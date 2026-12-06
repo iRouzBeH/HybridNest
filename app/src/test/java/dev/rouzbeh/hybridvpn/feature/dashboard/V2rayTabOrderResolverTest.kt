@@ -215,4 +215,36 @@ class V2rayTabOrderResolverTest {
         val cleanDecoded = V2rayTabOrderResolver.decodeTabOrder(cleanEncoded)
         assertEquals(listOf("SingleLinks", "sub:Alpha"), cleanDecoded)
     }
+
+    @Test
+    fun `11 snapshotOrderBeforeMutation keeps middle subscription fixed after update even when savedOrder was initially empty`() {
+        // Initial natural order from Room IDs: SingleLinks - VIP - Infinity
+        val initialSubKeys = listOf("sub:VIP", "sub:Infinity")
+        val savedOrderBeforeUpdate = emptyList<String>()
+
+        // Snapshot before VIP rows are deleted and re-inserted
+        val persistedBeforeUpdate = V2rayTabOrderResolver.snapshotOrderBeforeMutation(
+            savedOrder = savedOrderBeforeUpdate,
+            currentAvailableSubKeys = initialSubKeys
+        )
+        assertEquals(listOf("SingleLinks", "sub:VIP", "sub:Infinity"), persistedBeforeUpdate)
+
+        // After update, Room returns VIP with newer higher auto-increment IDs (after Infinity)
+        val roomKeysAfterUpdate = listOf("sub:Infinity", "sub:VIP")
+        val resolvedAfterUpdate = V2rayTabOrderResolver.resolveOrderedTabs(
+            savedOrder = persistedBeforeUpdate,
+            availableSubKeys = roomKeysAfterUpdate
+        )
+        assertEquals(listOf("SingleLinks", "sub:VIP", "sub:Infinity"), resolvedAfterUpdate)
+    }
+
+    @Test
+    fun `12 snapshotOrderBeforeMutation appends newly added subscription after existing order`() {
+        val persisted = V2rayTabOrderResolver.snapshotOrderBeforeMutation(
+            savedOrder = emptyList(),
+            currentAvailableSubKeys = listOf("sub:VIP", "sub:Infinity"),
+            addedSubKey = "sub:NewOne"
+        )
+        assertEquals(listOf("SingleLinks", "sub:VIP", "sub:Infinity", "sub:NewOne"), persisted)
+    }
 }

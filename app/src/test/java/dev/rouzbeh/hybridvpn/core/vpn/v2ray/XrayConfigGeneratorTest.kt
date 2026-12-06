@@ -478,4 +478,153 @@ class XrayConfigGeneratorTest {
         assertEquals(V2raySettings.DEFAULT_BYPASSED_DOMAINS, V2raySettings.BYPASSED_DOMAINS)
         assertEquals(V2raySettings.DEFAULT_ALLOW_LAN_HOTSPOT, V2raySettings.ALLOW_LAN_HOTSPOT)
     }
+
+    // ================================================== CUSTOM Xray JSON support
+
+    private fun customXrayJsonConfig(): String = """
+        {
+          "remarks": "🇬🇧🇮🇷 London | Crown",
+          "log": {"loglevel": "debug"},
+          "api": {"tag": "api", "services": ["StatsService"]},
+          "stats": {},
+          "metrics": {"tag": "metrics_out"},
+          "inbounds": [
+            {"tag": "socks", "port": 1080, "protocol": "socks"}
+          ],
+          "outbounds": [
+            {
+              "tag": "proxy",
+              "protocol": "vless",
+              "settings": {
+                "vnext": [
+                  {
+                    "address": "cdn.example.com",
+                    "port": 443,
+                    "users": [{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}]
+                  }
+                ]
+              },
+              "streamSettings": {
+                "network": "xhttp",
+                "security": "reality",
+                "sockopt": {"dialerProxy": "fragment"}
+              }
+            },
+            {
+              "tag": "fragment",
+              "protocol": "freedom",
+              "settings": {"fragment": {"packets": "tlshello", "length": "10-20", "interval": "10-20"}}
+            }
+          ],
+          "routing": {
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+              {"type": "field", "outboundTag": "proxy", "network": "tcp,udp"}
+            ]
+          }
+        }
+    """.trimIndent()
+
+    @Test
+    fun `isCustomXrayJson detects valid custom JSON configs and rejects URIs or non-outbound JSON`() {
+        assertTrue(XrayConfigGenerator.isCustomXrayJson(customXrayJsonConfig()))
+        assertFalse(XrayConfigGenerator.isCustomXrayJson("vless://uuid@host:443#test"))
+        assertFalse(XrayConfigGenerator.isCustomXrayJson("""{"foo":"bar"}"""))
+        assertFalse(XrayConfigGenerator.isCustomXrayJson("""{"outbounds":[]}"""))
+        assertFalse(XrayConfigGenerator.isCustomXrayJson("{malformed"))
+    }
+
+    @Test
+    fun `custom Xray JSON session config preserves outbounds, injects tun-socks-http inbounds and utility outbounds, and strips api stats`() {
+        val profile = VpnProfile(name = "Custom", protocol = "v2rayNG", serverAddress = customXrayJsonConfig())
+        val root = generate(profile)
+
+        assertFalse(root.has("api"))
+        assertFalse(root.has("stats"))
+        assertFalse(root.has("metrics"))
+        assertFalse(root.has("remarks"))
+        assertEquals("warning", root.getJSONObject("log").getString("loglevel"))
+
+        val inbounds = root.getJSONArray("inbounds")
+        val inboundTags = (0 until inbounds.length()).map { inbounds.getJSONObject(it).getString("tag") }
+        assertEquals(listOf("tun-in", "socks-in", "http-in"), inboundTags)
+        val httpIn = inbounds.getJSONObject(2)
+        assertEquals(XrayConfigGenerator.HTTP_PORT, httpIn.getInt("port"))
+        val socksIn = inbounds.getJSONObject(1)
+        assertEquals(XrayConfigGenerator.SOCKS_PORT, socksIn.getInt("port"))
+
+        val outbounds = root.getJSONArray("outbounds")
+        val outboundTags = (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }
+        assertEquals("proxy", outboundTags[0])
+        assertTrue(outboundTags.contains("fragment"))
+        assertTrue(outboundTags.contains("direct"))
+        assertTrue(outboundTags.contains("block"))
+        assertTrue(outboundTags.contains("dns-out"))
+
+        assertTrue(root.has("dns"))
+        val rules = routingRules(root)
+        val hasTunDnsRule = (0 until rules.length()).any { i ->
+            val r = rules.getJSONObject(i)
+            r.optString("outboundTag") == "dns-out" && r.optString("port") == "53"
+        }
+        assertTrue("Expected tun-in port-53 dns-out rule", hasTunDnsRule)
+
+        val pinned = XrayConfigGenerator.pinServerDomainResolution(root, "cdn.example.com", "198.51.100.7")
+        assertTrue(pinned)
+        assertEquals("198.51.100.7", root.getJSONObject("dns").getJSONObject("hosts").getString("cdn.example.com"))
+    }
+
+    @Test
+    fun `custom Xray JSON ping config strips inbounds, api, stats, and tun-in rules while keeping outbounds`() {
+        val rawWithTunRule = JSONObject(customXrayJsonConfig()).apply {
+            getJSONObject("routing").getJSONArray("rules").put(
+                JSONObject().apply {
+                    put("type", "field")
+                    put("inboundTag", org.json.JSONArray().put("tun-in"))
+                    put("outboundTag", "dns-out")
+                }
+            )
+        }.toString()
+        val profile = VpnProfile(name = "Custom", protocol = "v2rayNG", serverAddress = rawWithTunRule)
+        val pingRoot = pingGenerate(profile)
+
+        assertFalse(pingRoot.has("inbounds"))
+        assertFalse(pingRoot.has("api"))
+        assertFalse(pingRoot.has("stats"))
+        assertFalse(pingRoot.has("metrics"))
+        val outbounds = pingRoot.getJSONArray("outbounds")
+        assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"))
+        assertEquals("fragment", outbounds.getJSONObject(1).getString("tag"))
+
+        val rules = pingRoot.getJSONObject("routing").getJSONArray("rules")
+        assertEquals(1, rules.length())
+        assertEquals("proxy", rules.getJSONObject(0).getString("outboundTag"))
+    }
+
+    @Test
+    fun `custom protocol badge, endpoint extraction, and TCP preflight detection work for custom JSON`() {
+        val custom = customXrayJsonConfig()
+        assertEquals("CUSTOM • VLESS / XHTTP / REALITY", XrayConfigGenerator.extractCustomProtocolBadge(custom))
+
+        val root = JSONObject(custom)
+        assertEquals(listOf("cdn.example.com" to 443), XrayConfigGenerator.extractAllProxyEndpoints(root))
+        assertFalse(
+            "Fragment/dialerProxy custom config should skip simple TCP preflight",
+            XrayConfigGenerator.shouldRunTcpPreflight(root, isCustomJson = true)
+        )
+
+        val simpleCustom = """
+            {
+              "outbounds": [
+                {
+                  "tag": "proxy",
+                  "protocol": "vless",
+                  "settings": {"vnext": [{"address": "203.0.113.5", "port": 443, "users": [{"id": "u"}]}]},
+                  "streamSettings": {"network": "tcp", "security": "tls"}
+                }
+              ]
+            }
+        """.trimIndent()
+        assertTrue(XrayConfigGenerator.shouldRunTcpPreflight(JSONObject(simpleCustom), isCustomJson = true))
+    }
 }

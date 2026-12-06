@@ -13,6 +13,20 @@ object XrayConfigGenerator {
     const val SOCKS_PORT = 10808
     const val HTTP_PORT = 10809
 
+    private val UTILITY_PROTOCOLS = setOf("freedom", "blackhole", "dns", "loopback")
+
+    fun isCustomXrayJson(link: String): Boolean {
+        val trimmed = link.trim()
+        if (!trimmed.startsWith("{")) return false
+        return try {
+            val obj = JSONObject(trimmed)
+            val outbounds = obj.optJSONArray("outbounds")
+            outbounds != null && outbounds.length() > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Config for a REAL VPN session only. The ping/delay-test path must use
      * [generatePingConfig] instead — mirroring upstream v2rayNG, which builds a
@@ -22,6 +36,9 @@ object XrayConfigGenerator {
      * back through the proxy under test, which broke ping entirely.
      */
     fun generateConfig(profile: VpnProfile): String {
+        if (isCustomXrayJson(profile.serverAddress)) {
+            return generateCustomSessionConfig(profile.serverAddress)
+        }
         val root = JSONObject()
 
         root.put("log", JSONObject().apply { put("loglevel", "warning") })
@@ -37,53 +54,7 @@ object XrayConfigGenerator {
             })
         }
 
-        val inbounds = JSONArray()
-
-        // FIRST inbound: consumes raw IP packets from the Android tunFd
-        inbounds.put(org.json.JSONObject().apply {
-            put("tag", "tun-in")
-            put("protocol", "tun")
-            put("settings", org.json.JSONObject().apply {
-                put("mtu", 1400)
-                put("userLevel", 8)
-            })
-            put("sniffing", org.json.JSONObject().apply {
-                put("enabled", V2raySettings.SNIFFING_ENABLED)
-                put("destOverride", org.json.JSONArray().apply { put("http"); put("tls") })
-                put("routeOnly", false)
-            })
-        })
-
-        val listenAddress = if (V2raySettings.ALLOW_LAN_HOTSPOT) "0.0.0.0" else "127.0.0.1"
-
-        inbounds.put(JSONObject().apply {
-            put("tag", "socks-in")
-            put("protocol", "socks")
-            put("listen", listenAddress)
-            put("port", SOCKS_PORT)
-            put("settings", JSONObject().apply {
-                put("auth", "noauth")
-                put("udp", true)
-                put("userLevel", 8)
-            })
-            put("sniffing", JSONObject().apply {
-                put("enabled", V2raySettings.SNIFFING_ENABLED)
-                put("destOverride", JSONArray().apply { put("http"); put("tls") })
-                put("routeOnly", false)
-            })
-        })
-
-        inbounds.put(JSONObject().apply {
-            put("tag", "http-in")
-            put("protocol", "http")
-            put("listen", listenAddress)
-            put("port", HTTP_PORT)
-            put("settings", JSONObject().apply {
-                put("allowTransparent", false)
-                put("userLevel", 8)
-            })
-        })
-        root.put("inbounds", inbounds)
+        root.put("inbounds", buildStandardSessionInbounds())
 
         val outbounds = JSONArray()
         outbounds.put(buildProxyOutbound(profile, forSession = true).apply { put("tag", "proxy") })
@@ -154,6 +125,176 @@ object XrayConfigGenerator {
                 })
             })
         })
+
+        return root.toString()
+    }
+
+    private fun buildStandardSessionInbounds(): JSONArray {
+        val inbounds = JSONArray()
+
+        // FIRST inbound: consumes raw IP packets from the Android tunFd
+        inbounds.put(JSONObject().apply {
+            put("tag", "tun-in")
+            put("protocol", "tun")
+            put("settings", JSONObject().apply {
+                put("mtu", 1400)
+                put("userLevel", 8)
+            })
+            put("sniffing", JSONObject().apply {
+                put("enabled", V2raySettings.SNIFFING_ENABLED)
+                put("destOverride", JSONArray().apply { put("http"); put("tls") })
+                put("routeOnly", false)
+            })
+        })
+
+        val listenAddress = if (V2raySettings.ALLOW_LAN_HOTSPOT) "0.0.0.0" else "127.0.0.1"
+
+        inbounds.put(JSONObject().apply {
+            put("tag", "socks-in")
+            put("protocol", "socks")
+            put("listen", listenAddress)
+            put("port", SOCKS_PORT)
+            put("settings", JSONObject().apply {
+                put("auth", "noauth")
+                put("udp", true)
+                put("userLevel", 8)
+            })
+            put("sniffing", JSONObject().apply {
+                put("enabled", V2raySettings.SNIFFING_ENABLED)
+                put("destOverride", JSONArray().apply { put("http"); put("tls") })
+                put("routeOnly", false)
+            })
+        })
+
+        inbounds.put(JSONObject().apply {
+            put("tag", "http-in")
+            put("protocol", "http")
+            put("listen", listenAddress)
+            put("port", HTTP_PORT)
+            put("settings", JSONObject().apply {
+                put("allowTransparent", false)
+                put("userLevel", 8)
+            })
+        })
+
+        return inbounds
+    }
+
+    private fun generateCustomSessionConfig(rawJson: String): String {
+        val root = JSONObject(rawJson.trim())
+        root.remove("api")
+        root.remove("stats")
+        root.remove("metrics")
+        root.remove("remarks")
+        root.remove("remark")
+        root.remove("ps")
+
+        val logObj = root.optJSONObject("log")
+        if (logObj == null) {
+            root.put("log", JSONObject().apply { put("loglevel", "warning") })
+        } else {
+            val level = logObj.optString("loglevel", "").trim().lowercase(Locale.ROOT)
+            if (level.isEmpty() || level == "debug" || level == "info") {
+                logObj.put("loglevel", "warning")
+            }
+        }
+
+        root.put("inbounds", buildStandardSessionInbounds())
+
+        val outbounds = root.optJSONArray("outbounds") ?: JSONArray().also { root.put("outbounds", it) }
+        val existingTags = HashSet<String>()
+        for (i in 0 until outbounds.length()) {
+            val tag = outbounds.optJSONObject(i)?.optString("tag", "")?.trim()
+            if (!tag.isNullOrEmpty()) existingTags.add(tag)
+        }
+        if ("direct" !in existingTags) {
+            outbounds.put(JSONObject().apply {
+                put("tag", "direct")
+                put("protocol", "freedom")
+                put("settings", JSONObject().put("domainStrategy", "UseIP"))
+            })
+        }
+        if ("block" !in existingTags) {
+            outbounds.put(JSONObject().apply {
+                put("tag", "block")
+                put("protocol", "blackhole")
+                put("settings", JSONObject())
+            })
+        }
+        if ("dns-out" !in existingTags) {
+            outbounds.put(JSONObject().apply {
+                put("tag", "dns-out")
+                put("protocol", "dns")
+                put("settings", JSONObject().apply {
+                    put("nonIPQuery", "drop")
+                    put("blockTypes", JSONArray().apply {
+                        put(28)
+                        put(65)
+                    })
+                })
+            })
+        }
+
+        var injectedSessionDns = false
+        if (!root.has("dns") || root.optJSONObject("dns") == null) {
+            if (V2raySettings.SESSION_DNS_MODULE) {
+                putSessionDns(root)
+                injectedSessionDns = true
+            } else {
+                root.put("dns", JSONObject().apply {
+                    put("servers", JSONArray().apply { put("8.8.8.8"); put("1.1.1.1") })
+                    put("queryStrategy", "UseIPv4")
+                    put("disableCache", false)
+                })
+            }
+        }
+
+        val routing = root.optJSONObject("routing") ?: JSONObject().apply {
+            put("domainStrategy", "AsIs")
+        }.also { root.put("routing", it) }
+        val existingRules = routing.optJSONArray("rules") ?: JSONArray().also { routing.put("rules", it) }
+
+        var hasDnsOutRule = false
+        for (i in 0 until existingRules.length()) {
+            val rule = existingRules.optJSONObject(i) ?: continue
+            if (rule.optString("outboundTag") == "dns-out") {
+                hasDnsOutRule = true
+                break
+            }
+        }
+
+        val prefixRules = JSONArray()
+        if (injectedSessionDns) {
+            val primaryOutbound = findPrimaryProxyOutbound(root)
+            val primaryTag = primaryOutbound?.optString("tag", "")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: "proxy".also { primaryOutbound?.put("tag", it) }
+            prefixRules.put(JSONObject().apply {
+                put("type", "field")
+                put("inboundTag", JSONArray().apply { put(V2raySettings.TAG_DOMESTIC_DNS) })
+                put("outboundTag", "direct")
+            })
+            prefixRules.put(JSONObject().apply {
+                put("type", "field")
+                put("inboundTag", JSONArray().apply { put(V2raySettings.TAG_DNS) })
+                put("outboundTag", primaryTag)
+            })
+        }
+        if (!hasDnsOutRule) {
+            prefixRules.put(JSONObject().apply {
+                put("type", "field")
+                put("port", "53")
+                put("network", "udp,tcp")
+                put("inboundTag", JSONArray().apply { put("tun-in") })
+                put("outboundTag", "dns-out")
+            })
+        }
+
+        if (prefixRules.length() > 0) {
+            val merged = JSONArray()
+            for (i in 0 until prefixRules.length()) merged.put(prefixRules.get(i))
+            for (i in 0 until existingRules.length()) merged.put(existingRules.get(i))
+            routing.put("rules", merged)
+        }
 
         return root.toString()
     }
@@ -258,21 +399,31 @@ object XrayConfigGenerator {
         val dnsObj = root.optJSONObject("dns") ?: return false
         val hosts = dnsObj.optJSONObject("hosts") ?: JSONObject().also { dnsObj.put("hosts", it) }
         hosts.put(serverDomain.trim(), resolvedIp)
-        val rules = root.getJSONObject("routing").getJSONArray("rules")
+        val routing = root.optJSONObject("routing") ?: JSONObject().apply {
+            put("domainStrategy", "AsIs")
+        }.also { root.put("routing", it) }
+        val rules = routing.optJSONArray("rules") ?: JSONArray().also { routing.put("rules", it) }
         val shifted = JSONArray()
         shifted.put(rule)
         for (i in 0 until rules.length()) shifted.put(rules.get(i))
-        root.getJSONObject("routing").put("rules", shifted)
+        routing.put("rules", shifted)
         return true
     }
 
     /**
      * Extracts the server endpoint (host and port) from a configuration string.
-     * Supports wireguard://, WireGuard .conf, vless://, trojan://, and vmess://.
+     * Supports wireguard://, WireGuard .conf, vless://, trojan://, vmess://, and CUSTOM Xray JSON.
      */
     fun extractServerEndpoint(addressOrConfig: String): Pair<String, Int>? {
         val trimmed = addressOrConfig.trim()
         return when {
+            isCustomXrayJson(trimmed) -> {
+                runCatching {
+                    val root = JSONObject(trimmed)
+                    val primary = findPrimaryProxyOutbound(root) ?: return null
+                    extractEndpointFromOutbound(primary)
+                }.getOrNull()
+            }
             WireGuardConfig.isWireGuardConfig(trimmed) -> {
                 runCatching {
                     val wg = WireGuardConfig.parse(trimmed)
@@ -303,12 +454,26 @@ object XrayConfigGenerator {
     fun extractServerEndpoint(profile: VpnProfile): Pair<String, Int>? =
         extractServerEndpoint(profile.serverAddress)
 
+    fun findPrimaryProxyOutbound(root: JSONObject): JSONObject? {
+        val outbounds = root.optJSONArray("outbounds") ?: return null
+        var firstNonUtility: JSONObject? = null
+        for (i in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(i) ?: continue
+            if (outbound.optString("tag") == "proxy") return outbound
+            val proto = outbound.optString("protocol").trim().lowercase(Locale.ROOT)
+            if (firstNonUtility == null && proto.isNotEmpty() && proto !in UTILITY_PROTOCOLS) {
+                firstNonUtility = outbound
+            }
+        }
+        return firstNonUtility
+    }
+
     /**
      * Extracts the server endpoint (host and port) from an Xray outbound JSON object (e.g. tagged "proxy").
-     * Supports vless, vmess, trojan, and wireguard outbounds.
+     * Supports vless, vmess, trojan, shadowsocks, socks, http, and wireguard outbounds.
      */
     fun extractEndpointFromOutbound(outbound: JSONObject): Pair<String, Int>? {
-        val protocol = outbound.optString("protocol")
+        val protocol = outbound.optString("protocol").trim().lowercase(Locale.ROOT)
         val settings = outbound.optJSONObject("settings") ?: return null
         return when (protocol) {
             "vless", "vmess" -> {
@@ -317,7 +482,7 @@ object XrayConfigGenerator {
                 val port = target.optInt("port", 443)
                 if (addr.isNotBlank()) Pair(addr, port) else null
             }
-            "trojan" -> {
+            "trojan", "shadowsocks", "socks", "http" -> {
                 val target = settings.optJSONArray("servers")?.optJSONObject(0) ?: return null
                 val addr = target.optString("address")
                 val port = target.optInt("port", 443)
@@ -329,6 +494,121 @@ object XrayConfigGenerator {
                 WireGuardConfig.parseHostAndPort(ep)
             }
             else -> null
+        }
+    }
+
+    fun extractAllProxyEndpoints(root: JSONObject): List<Pair<String, Int>> {
+        val outbounds = root.optJSONArray("outbounds") ?: return emptyList()
+        val result = LinkedHashSet<Pair<String, Int>>()
+        for (i in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(i) ?: continue
+            val proto = outbound.optString("protocol").trim().lowercase(Locale.ROOT)
+            if (proto.isEmpty() || proto in UTILITY_PROTOCOLS) continue
+            val settings = outbound.optJSONObject("settings") ?: continue
+
+            val vnext = settings.optJSONArray("vnext")
+            if (vnext != null) {
+                for (j in 0 until vnext.length()) {
+                    val item = vnext.optJSONObject(j) ?: continue
+                    val addr = item.optString("address").trim()
+                    val port = item.optInt("port", 443)
+                    if (addr.isNotEmpty() && port > 0) result.add(addr to port)
+                }
+            }
+
+            val servers = settings.optJSONArray("servers")
+            if (servers != null) {
+                for (j in 0 until servers.length()) {
+                    val item = servers.optJSONObject(j) ?: continue
+                    val addr = item.optString("address").trim()
+                    val port = item.optInt("port", 443)
+                    if (addr.isNotEmpty() && port > 0) result.add(addr to port)
+                }
+            }
+
+            val peers = settings.optJSONArray("peers")
+            if (peers != null) {
+                for (j in 0 until peers.length()) {
+                    val item = peers.optJSONObject(j) ?: continue
+                    val ep = item.optString("endpoint").trim()
+                    WireGuardConfig.parseHostAndPort(ep)?.let { (addr, port) ->
+                        if (addr.isNotBlank() && port > 0) result.add(addr.trim() to port)
+                    }
+                }
+            }
+        }
+        return result.toList()
+    }
+
+    fun shouldRunTcpPreflight(root: JSONObject, isCustomJson: Boolean): Boolean {
+        if (!isCustomJson) return true
+        val outbounds = root.optJSONArray("outbounds") ?: return false
+        val proxyOutbounds = mutableListOf<JSONObject>()
+        for (i in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(i) ?: continue
+            val proto = outbound.optString("protocol").trim().lowercase(Locale.ROOT)
+            val settings = outbound.optJSONObject("settings")
+            if (settings?.has("fragment") == true) return false
+            if (proto.isNotEmpty() && proto !in UTILITY_PROTOCOLS) {
+                if (proto == "wireguard") return false
+                proxyOutbounds.add(outbound)
+            }
+        }
+        if (proxyOutbounds.size != 1) return false
+        val primary = proxyOutbounds.first()
+        val proto = primary.optString("protocol").trim().lowercase(Locale.ROOT)
+        if (proto !in setOf("vless", "vmess", "trojan")) return false
+
+        val stream = primary.optJSONObject("streamSettings")
+        val dialerProxy = stream?.optJSONObject("sockopt")?.optString("dialerProxy", "")?.trim()
+        if (!dialerProxy.isNullOrEmpty()) return false
+
+        val network = stream?.optString("network", "")?.trim()?.lowercase(Locale.ROOT)
+        if (network in setOf("kcp", "mkcp", "quic")) return false
+
+        return extractEndpointFromOutbound(primary) != null
+    }
+
+    fun extractCustomProtocolBadge(link: String): String {
+        if (!isCustomXrayJson(link)) return "CUSTOM"
+        return try {
+            val root = JSONObject(link.trim())
+            val primary = findPrimaryProxyOutbound(root) ?: return "CUSTOM"
+            val rawProto = primary.optString("protocol", "").trim().lowercase(Locale.ROOT)
+            if (rawProto.isEmpty()) return "CUSTOM"
+
+            val protoLabel = when (rawProto) {
+                "shadowsocks" -> "SS"
+                "wireguard" -> "WG"
+                else -> rawProto.uppercase(Locale.ROOT)
+            }
+
+            val stream = primary.optJSONObject("streamSettings")
+            val rawNet = stream?.optString("network", "")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val netLabel = when (rawNet) {
+                "" -> ""
+                "splithttp", "xhttp", "x-http" -> "XHTTP"
+                "raw" -> "TCP"
+                else -> rawNet.uppercase(Locale.ROOT)
+            }
+
+            val rawSec = stream?.optString("security", "")?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            val secLabel = if (rawSec.isNotEmpty() && rawSec != "none") rawSec.uppercase(Locale.ROOT) else ""
+
+            buildString {
+                append("CUSTOM • ")
+                append(protoLabel)
+                if (netLabel.isNotEmpty()) {
+                    append(" / ")
+                    append(netLabel)
+                }
+                if (secLabel.isNotEmpty()) {
+                    append(" / ")
+                    append(secLabel)
+                }
+            }
+        } catch (_: Exception) {
+            "CUSTOM"
         }
     }
 
@@ -387,6 +667,9 @@ object XrayConfigGenerator {
      * made every profile measure -1.
      */
     fun generatePingConfig(profile: VpnProfile): String {
+        if (isCustomXrayJson(profile.serverAddress)) {
+            return generateCustomPingConfig(profile.serverAddress)
+        }
         val root = JSONObject()
 
         root.put("log", JSONObject().apply { put("loglevel", "warning") })
@@ -486,6 +769,37 @@ object XrayConfigGenerator {
                 })
             })
         })
+
+        return root.toString()
+    }
+
+    private fun generateCustomPingConfig(rawJson: String): String {
+        val root = JSONObject(rawJson.trim())
+        root.remove("inbounds")
+        root.remove("api")
+        root.remove("stats")
+        root.remove("metrics")
+        root.remove("remarks")
+        root.remove("remark")
+        root.remove("ps")
+        root.put("log", JSONObject().apply { put("loglevel", "warning") })
+
+        val routing = root.optJSONObject("routing")
+        val rules = routing?.optJSONArray("rules")
+        if (rules != null) {
+            val filtered = JSONArray()
+            for (i in 0 until rules.length()) {
+                val rule = rules.optJSONObject(i) ?: continue
+                val inboundTags = rule.optJSONArray("inboundTag")
+                val referencesTunIn = inboundTags != null && (0 until inboundTags.length()).any { idx ->
+                    inboundTags.optString(idx) == "tun-in"
+                }
+                if (!referencesTunIn) {
+                    filtered.put(rule)
+                }
+            }
+            routing.put("rules", filtered)
+        }
 
         return root.toString()
     }

@@ -1,11 +1,15 @@
 package dev.rouzbeh.hybridvpn.service
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ConnectionState {
     DISCONNECTED,
@@ -79,6 +83,9 @@ object VpnStateManager {
     private val _connectivityDegraded = MutableStateFlow(false)
     val connectivityDegraded: StateFlow<Boolean> = _connectivityDegraded.asStateFlow()
 
+    private val _isWaitingForNetwork = MutableStateFlow(false)
+    val isWaitingForNetwork: StateFlow<Boolean> = _isWaitingForNetwork.asStateFlow()
+
     /**
      * Set while a user/application-initiated cancellation is in progress for the
      * current session. While true, a native ERROR report is re-interpreted as the
@@ -89,7 +96,7 @@ object VpnStateManager {
     var intentionalCancelInFlight: Boolean = false
         private set
 
-    private val _speed = MutableStateFlow(Pair("0 B/s", "0 B/s"))
+    private val _speed = MutableStateFlow(Pair("0 B", "0 B"))
     val speed: StateFlow<Pair<String, String>> = _speed.asStateFlow()
 
     private val _rawSpeed = MutableStateFlow(Pair(0L, 0L))
@@ -97,14 +104,28 @@ object VpnStateManager {
 
     private var startRx = -1L
     private var startTx = -1L
-    var connectionStartTime: Long = 0L
-        private set
+    private val uptimeLock = Any()
+
+    @Volatile
+    internal var nowMsProvider: () -> Long = { System.currentTimeMillis() }
+    private fun nowMs(): Long = nowMsProvider()
+
+    private val _connectionStartTime = MutableStateFlow(0L)
+    val connectionStartTimeFlow: StateFlow<Long> = _connectionStartTime.asStateFlow()
+    val connectionStartTime: Long
+        get() = _connectionStartTime.value
+
+    private val _frozenUptimeMs = MutableStateFlow<Long?>(null)
+    val frozenUptimeMs: StateFlow<Long?> = _frozenUptimeMs.asStateFlow()
+
+    private var preservedUptimeForReconnectMs: Long? = null
 
     private var sharedPrefs: android.content.SharedPreferences? = null
 
     private val engineScope =
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
+        CoroutineScope(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.SupervisorJob())
     private var speedJob: kotlinx.coroutines.Job? = null
+    private val speedLock = Any()
 
     private fun formatBytesStr(bytes: Long): String {
         if (bytes <= 0) return "0 B"
@@ -118,77 +139,139 @@ object VpnStateManager {
         )
     }
 
-    @Volatile
-    private var speedGeneration = 0L
+    private val speedGeneration = AtomicLong(0L)
 
-    fun startEngine(context: android.content.Context, protocol: String) {
-        if (speedJob != null && speedJob?.isActive == true) {
-            // Already running, no need to restart and reset usage
-            return
-        }
-        val generation = ++speedGeneration
-        speedJob?.cancel()
-        speedJob = null
-        resetUsage()
-
-        speedJob = engineScope.launch {
-            val myUid = android.os.Process.myUid()
+    fun startEngine(context: Context, forceRestart: Boolean = false) {
+        val myUid = android.os.Process.myUid()
+        startEngineWithStatsProvider(forceRestart = forceRestart) {
             val uidRx = android.net.TrafficStats.getUidRxBytes(myUid)
             val uidTx = android.net.TrafficStats.getUidTxBytes(myUid)
             val useUidCounters = uidRx != android.net.TrafficStats.UNSUPPORTED.toLong() &&
                 uidTx != android.net.TrafficStats.UNSUPPORTED.toLong()
-            var baselineRx = if (useUidCounters) uidRx else android.net.TrafficStats.getTotalRxBytes()
-            var baselineTx = if (useUidCounters) uidTx else android.net.TrafficStats.getTotalTxBytes()
-            var prevRx = baselineRx
-            var prevTx = baselineTx
-            startRx = baselineRx
-            startTx = baselineTx
+            if (useUidCounters) {
+                Pair(uidRx, uidTx)
+            } else {
+                Pair(
+                    android.net.TrafficStats.getTotalRxBytes(),
+                    android.net.TrafficStats.getTotalTxBytes()
+                )
+            }
+        }
+    }
 
-            try {
-                while (kotlinx.coroutines.currentCoroutineContext().isActive && generation == speedGeneration) {
-                    val currentRx = if (useUidCounters) {
-                        android.net.TrafficStats.getUidRxBytes(myUid)
-                    } else {
-                        android.net.TrafficStats.getTotalRxBytes()
-                    }
-                    val currentTx = if (useUidCounters) {
-                        android.net.TrafficStats.getUidTxBytes(myUid)
-                    } else {
-                        android.net.TrafficStats.getTotalTxBytes()
-                    }
+    fun startEngine(context: Context, protocol: String, forceRestart: Boolean = false) {
+        startEngine(context, forceRestart = forceRestart)
+    }
 
-                    val deltaRx = currentRx - prevRx
-                    val deltaTx = currentTx - prevTx
-                    // Android counters can reset across a network/interface change or overflow.
-                    if (currentRx < baselineRx || deltaRx < 0 || deltaRx > 10_000_000_000L) {
-                        baselineRx = currentRx
-                    }
-                    if (currentTx < baselineTx || deltaTx < 0 || deltaTx > 10_000_000_000L) {
-                        baselineTx = currentTx
-                    }
-                    prevRx = currentRx
-                    prevTx = currentTx
+    internal fun startEngineWithStatsProvider(
+        forceRestart: Boolean = false,
+        pollIntervalMs: Long = 1000L,
+        scope: CoroutineScope = engineScope,
+        statsProvider: () -> Pair<Long, Long>
+    ) {
+        val myGen: Long
+        synchronized(speedLock) {
+            if (!forceRestart && speedJob?.isActive == true) {
+                // Already running, no need to restart and reset usage
+                return
+            }
+            myGen = speedGeneration.incrementAndGet()
+            speedJob?.cancel()
+            speedJob = null
+            startRx = -1L
+            startTx = -1L
+            _speed.value = Pair("0 B", "0 B")
+            _rawSpeed.value = Pair(0L, 0L)
+        }
 
-                    val rxVolume = (currentRx - baselineRx).coerceAtLeast(0L)
-                    val txVolume = (currentTx - baselineTx).coerceAtLeast(0L)
-                    updateSpeed(
-                        formatBytesStr(rxVolume), formatBytesStr(txVolume), rxVolume, txVolume
-                    )
-                    kotlinx.coroutines.delay(1000)
-                }
-            } finally {
-                if (generation == speedGeneration) {
-                    resetUsage()
+        val (initialRx, initialTx) = runCatching { statsProvider() }.getOrDefault(Pair(0L, 0L))
+
+        synchronized(speedLock) {
+            if (myGen != speedGeneration.get()) return
+            startRx = initialRx
+            startTx = initialTx
+
+            speedJob = scope.launch {
+                var baselineRx = initialRx
+                var baselineTx = initialTx
+                var prevRx = initialRx
+                var prevTx = initialTx
+
+                try {
+                    while (currentCoroutineContext().isActive &&
+                        myGen == speedGeneration.get() &&
+                        _connectionState.value == ConnectionState.CONNECTED
+                    ) {
+                        val (currentRx, currentTx) = runCatching { statsProvider() }
+                            .getOrDefault(Pair(prevRx, prevTx))
+
+                        if (myGen != speedGeneration.get() ||
+                            _connectionState.value != ConnectionState.CONNECTED
+                        ) {
+                            break
+                        }
+
+                        val deltaRx = currentRx - prevRx
+                        val deltaTx = currentTx - prevTx
+                        // Android counters can reset across a network/interface change or overflow.
+                        if (currentRx < baselineRx || deltaRx < 0 || deltaRx > 10_000_000_000L) {
+                            baselineRx = currentRx
+                        }
+                        if (currentTx < baselineTx || deltaTx < 0 || deltaTx > 10_000_000_000L) {
+                            baselineTx = currentTx
+                        }
+                        prevRx = currentRx
+                        prevTx = currentTx
+
+                        val rxVolume = (currentRx - baselineRx).coerceAtLeast(0L)
+                        val txVolume = (currentTx - baselineTx).coerceAtLeast(0L)
+                        synchronized(speedLock) {
+                            if (myGen == speedGeneration.get() &&
+                                _connectionState.value == ConnectionState.CONNECTED
+                            ) {
+                                updateSpeed(
+                                    formatBytesStr(rxVolume),
+                                    formatBytesStr(txVolume),
+                                    rxVolume,
+                                    txVolume
+                                )
+                            }
+                        }
+                        delay(pollIntervalMs)
+                    }
+                } finally {
+                    synchronized(speedLock) {
+                        if (myGen == speedGeneration.get()) {
+                            startRx = -1L
+                            startTx = -1L
+                            _speed.value = Pair("0 B", "0 B")
+                            _rawSpeed.value = Pair(0L, 0L)
+                            speedJob = null
+                        }
+                    }
                 }
             }
         }
     }
 
-    fun stopEngine(context: android.content.Context) {
-        speedGeneration++
-        speedJob?.cancel()
-        speedJob = null
-        resetUsage()
+    fun stopEngine() {
+        synchronized(speedLock) {
+            speedGeneration.incrementAndGet()
+            speedJob?.cancel()
+            speedJob = null
+            startRx = -1L
+            startTx = -1L
+            _speed.value = Pair("0 B", "0 B")
+            _rawSpeed.value = Pair(0L, 0L)
+            _isWaitingForNetwork.value = false
+        }
+        try {
+            sharedPrefs?.edit()?.remove("START_RX")?.remove("START_TX")?.apply()
+        } catch (_: Throwable) {}
+    }
+
+    fun stopEngine(context: Context) {
+        stopEngine()
     }
 
     fun initPersist(context: android.content.Context) {
@@ -201,9 +284,9 @@ object VpnStateManager {
         // Always refresh cached values from disk so a recreated ViewModel/Service
         // sees the persisted START_TIME even when the singleton already has a
         // SharedPreferences instance (process survived while Activity died).
-        connectionStartTime = sharedPrefs?.getLong("START_TIME", 0L) ?: 0L
-        startRx = sharedPrefs?.getLong("START_RX", -1L) ?: -1L
-        startTx = sharedPrefs?.getLong("START_TX", -1L) ?: -1L
+        synchronized(uptimeLock) {
+            _connectionStartTime.value = sharedPrefs?.getLong("START_TIME", 0L) ?: 0L
+        }
     }
 
     fun getSavedState(context: android.content.Context): Pair<ConnectionState, Long> {
@@ -235,6 +318,7 @@ object VpnStateManager {
     /** Marks an intentional user/app cancellation; affects the next native ERROR report. */
     fun beginIntentionalCancel() {
         intentionalCancelInFlight = true
+        clearPreservedUptime()
     }
 
     /** Clears the intentional-cancel flag (new session start or teardown done). */
@@ -244,6 +328,50 @@ object VpnStateManager {
 
     fun setConnectivityDegraded(degraded: Boolean) {
         _connectivityDegraded.value = degraded
+    }
+
+    fun prepareForAutoReconnect() {
+        synchronized(uptimeLock) {
+            val snapshot = _frozenUptimeMs.value ?: run {
+                val start = _connectionStartTime.value
+                if (start > 0L) (nowMs() - start).coerceAtLeast(0L) else null
+            }
+            if (snapshot != null) {
+                preservedUptimeForReconnectMs = snapshot
+                _frozenUptimeMs.value = snapshot
+            }
+        }
+    }
+
+    fun clearPreservedUptime() {
+        synchronized(uptimeLock) {
+            preservedUptimeForReconnectMs = null
+            _frozenUptimeMs.value = null
+        }
+    }
+
+    fun setWaitingForNetwork(waiting: Boolean) {
+        synchronized(uptimeLock) {
+            _isWaitingForNetwork.value = waiting
+            if (waiting) {
+                val start = _connectionStartTime.value
+                if (_frozenUptimeMs.value == null && start > 0L) {
+                    _frozenUptimeMs.value = (nowMs() - start).coerceAtLeast(0L)
+                }
+            } else if (preservedUptimeForReconnectMs == null) {
+                val frozen = _frozenUptimeMs.value
+                if (frozen != null) {
+                    if (_connectionState.value == ConnectionState.CONNECTED) {
+                        val resumedStart = (nowMs() - frozen).coerceAtLeast(1L)
+                        _connectionStartTime.value = resumedStart
+                        try {
+                            sharedPrefs?.edit()?.putLong("START_TIME", resumedStart)?.apply()
+                        } catch (_: Throwable) {}
+                    }
+                    _frozenUptimeMs.value = null
+                }
+            }
+        }
     }
 
     @Volatile
@@ -292,6 +420,17 @@ object VpnStateManager {
         }
 
         val prevState = _connectionState.value
+        if (newState == ConnectionState.ERROR &&
+            !intentionalCancelInFlight &&
+            _isWaitingForNetwork.value &&
+            prevState == ConnectionState.CONNECTED
+        ) {
+            logDebug(
+                TAG,
+                "Native ERROR suppressed while waiting for underlying network recovery"
+            )
+            return
+        }
         val effectiveState = if (newState == ConnectionState.ERROR && intentionalCancelInFlight) {
             logDebug(
                 TAG,
@@ -334,18 +473,43 @@ object VpnStateManager {
             // OpenConnect's native path calls updateStateFromNative(2) without
             // ever broadcasting DetailedState, so connectionStartTime would remain
             // 0 and the ViewModel would compute uptime = 0 on replay.
-            val prefs = sharedPrefs
-            if (prefs != null) {
-                val existing = prefs.getLong("START_TIME", 0L)
-                if (existing == 0L) {
-                    val now = System.currentTimeMillis()
-                    connectionStartTime = now
-                    prefs.edit().putLong("START_TIME", now).apply()
+            synchronized(uptimeLock) {
+                val preserved = preservedUptimeForReconnectMs
+                val frozen = _frozenUptimeMs.value
+                if (preserved != null) {
+                    val resumedStart = (nowMs() - preserved).coerceAtLeast(1L)
+                    _connectionStartTime.value = resumedStart
+                    try {
+                        sharedPrefs?.edit()?.putLong("START_TIME", resumedStart)?.apply()
+                    } catch (_: Throwable) {}
+                    preservedUptimeForReconnectMs = null
+                    _frozenUptimeMs.value = null
+                } else if (frozen != null && !_isWaitingForNetwork.value) {
+                    val resumedStart = (nowMs() - frozen).coerceAtLeast(1L)
+                    _connectionStartTime.value = resumedStart
+                    try {
+                        sharedPrefs?.edit()?.putLong("START_TIME", resumedStart)?.apply()
+                    } catch (_: Throwable) {}
+                    _frozenUptimeMs.value = null
                 } else {
-                    connectionStartTime = existing
+                    val prefs = sharedPrefs
+                    if (prefs != null) {
+                        val existing = prefs.getLong("START_TIME", 0L)
+                        if (existing == 0L) {
+                            val now = nowMs()
+                            _connectionStartTime.value = now
+                            try {
+                                prefs.edit().putLong("START_TIME", now).apply()
+                            } catch (_: Throwable) {}
+                        } else {
+                            _connectionStartTime.value = existing
+                        }
+                    } else {
+                        if (_connectionStartTime.value == 0L) {
+                            _connectionStartTime.value = nowMs()
+                        }
+                    }
                 }
-            } else {
-                if (connectionStartTime == 0L) connectionStartTime = System.currentTimeMillis()
             }
             _connectivityDegraded.value = false
             // Do NOT reset usage on CONNECTED.
@@ -353,19 +517,47 @@ object VpnStateManager {
         }
 
         if (state == ConnectionState.CONNECTING) {
-            connectionStartTime = 0L
-            sharedPrefs?.edit()?.putLong("START_TIME", 0L)?.apply()
+            synchronized(uptimeLock) {
+                if (preservedUptimeForReconnectMs == null) {
+                    _frozenUptimeMs.value = null
+                }
+                _connectionStartTime.value = 0L
+                try {
+                    sharedPrefs?.edit()?.remove("START_TIME")?.apply()
+                } catch (_: Throwable) {}
+            }
             _connectivityDegraded.value = false
-            resetUsage()
+            stopEngine()
+        }
+
+        if (state == ConnectionState.RECONNECTING ||
+            state == ConnectionState.DISCONNECTING ||
+            state == ConnectionState.CANCELING
+        ) {
+            if (state == ConnectionState.DISCONNECTING || state == ConnectionState.CANCELING) {
+                clearPreservedUptime()
+            }
+            stopEngine()
         }
 
         if (state.isTerminal) {
             _detailedConnectionState.value = DetailedState.Ready
-            connectionStartTime = 0L
-            sharedPrefs?.edit()?.putLong("START_TIME", 0L)?.apply()
+            synchronized(uptimeLock) {
+                val isFailureOrCancel = state == ConnectionState.ERROR ||
+                    state == ConnectionState.FAILED ||
+                    state == ConnectionState.CANCELLED
+                if (isFailureOrCancel || preservedUptimeForReconnectMs == null) {
+                    preservedUptimeForReconnectMs = null
+                    _frozenUptimeMs.value = null
+                }
+                _connectionStartTime.value = 0L
+                try {
+                    sharedPrefs?.edit()?.remove("START_TIME")?.apply()
+                } catch (_: Throwable) {}
+            }
             _selectionLocked.value = false
             _connectivityDegraded.value = false
-            resetUsage()
+            stopEngine()
         }
     }
 
@@ -428,30 +620,29 @@ object VpnStateManager {
     }
 
     fun resetUsage() {
-        startRx = -1L
-        startTx = -1L
-        _speed.value = Pair("0 B/s", "0 B/s")
-        _rawSpeed.value = Pair(0L, 0L)
+        stopEngine()
     }
 
     fun updateDetailedState(detailedState: DetailedState) {
         _detailedConnectionState.value = detailedState
         if (detailedState is DetailedState.Connected) {
-            // Ensure SharedPreferences handle is available (e.g. ViewModel was
-            // destroyed and recreated after process stayed alive; initPersist may
-            // not have been called on the new instance path).
-            if (sharedPrefs == null) {
-                // Fall back to reading without caching handle if no context; else
-                // this will be retried via the next broadcast with a context.
-                // Prefer no-op persistence over crash.
-            }
-            val existingTime = sharedPrefs?.getLong("START_TIME", 0L) ?: 0L
-            if (existingTime == 0L) {
-                val currentTime = System.currentTimeMillis()
-                connectionStartTime = currentTime
-                sharedPrefs?.edit()?.putLong("START_TIME", currentTime)?.apply()
-            } else {
-                connectionStartTime = existingTime
+            synchronized(uptimeLock) {
+                if (preservedUptimeForReconnectMs != null || _frozenUptimeMs.value != null) {
+                    return
+                }
+                // Ensure SharedPreferences handle is available (e.g. ViewModel was
+                // destroyed and recreated after process stayed alive; initPersist may
+                // not have been called on the new instance path).
+                val existingTime = sharedPrefs?.getLong("START_TIME", 0L) ?: 0L
+                if (existingTime == 0L) {
+                    val currentTime = nowMs()
+                    _connectionStartTime.value = currentTime
+                    try {
+                        sharedPrefs?.edit()?.putLong("START_TIME", currentTime)?.apply()
+                    } catch (_: Throwable) {}
+                } else {
+                    _connectionStartTime.value = existingTime
+                }
             }
         }
     }
@@ -465,7 +656,11 @@ object VpnStateManager {
         try {
             if (sharedPrefs == null) initPersist(context)
             val t = sharedPrefs?.getLong("START_TIME", 0L) ?: 0L
-            if (t != 0L) connectionStartTime = t
+            if (t != 0L) {
+                synchronized(uptimeLock) {
+                    _connectionStartTime.value = t
+                }
+            }
         } catch (_: Throwable) {}
     }
 }

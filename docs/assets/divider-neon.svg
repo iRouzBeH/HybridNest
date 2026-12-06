@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 24" width="1200" height="24" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Neon divider">
+  <defs>
+    <linearGradient id="laser" gradientUnits="userSpaceOnUse" x1="0" y1="12" x2="1200" y2="12">
+      <stop offset="0" stop-color="#00D8E6" stop-opacity="0"/>
+      <stop offset="0.25" stop-color="#00D8E6" stop-opacity="0.45"/>
+      <stop offset="0.48" stop-color="#00D8E6" stop-opacity="0.95"/>
+      <stop offset="0.50" stop-color="#00D8E6" stop-opacity="1"/>
+      <stop offset="0.52" stop-color="#00D8E6" stop-opacity="0.95"/>
+      <stop offset="0.75" stop-color="#00D8E6" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#00D8E6" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="glow" filterUnits="userSpaceOnUse" x="540" y="0" width="120" height="24">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.0" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="soft" filterUnits="userSpaceOnUse" x="0" y="0" width="1200" height="24">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.5"/>
+    </filter>
+  </defs>
+
+  <!-- soft halo under the laser -->
+  <rect x="0" y="10" width="1200" height="4" fill="url(#laser)" opacity="0.35" filter="url(#soft)"/>
+
+  <!-- crisp laser line (split symmetrically around the center node) -->
+  <rect x="0" y="11.25" width="576" height="1.5" rx="0.75" fill="url(#laser)"/>
+  <rect x="624" y="11.25" width="576" height="1.5" rx="0.75" fill="url(#laser)"/>
+
+  <!-- flanking micro-dots equidistant from cx=600 (576 and 624) -->
+  <circle cx="576" cy="12" r="1.8" fill="#00E5FF" opacity="0.85" filter="url(#glow)"/>
+  <circle cx="624" cy="12" r="1.8" fill="#00E5FF" opacity="0.85" filter="url(#glow)"/>
+
+  <!-- glowing diamond node strictly centered at (600, 12) -->
+  <path d="M600 5 L607 12 L600 19 L593 12 Z" fill="#00E5FF" filter="url(#glow)"/>
+  <path d="M600 8.5 L603.5 12 L600 15.5 L596.5 12 Z" fill="#E6FDFF" opacity="0.9"/>
+</svg>

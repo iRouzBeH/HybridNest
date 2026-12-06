@@ -1,155 +1,185 @@
-# HybridNest
+<div align="center">
 
-<p align="center">
-  <strong>Advanced Multi-Protocol Android VPN Client</strong><br>
-  <em>Unified Native Cisco AnyConnect, WireGuard (gVisor Netstack), and v2rayNG (Xray-core)</em>
+<img src="docs/banner.png" alt="HybridNest Banner" width="100%" />
+
+<h1>HybridNest</h1>
+
+<p><strong>Three VPN engines. One unified Android core. Zero telemetry.</strong></p>
+
+<p>
+  <a href="https://github.com/iRouzBeH/HybridNest/releases/latest"><img src="https://img.shields.io/badge/Release-v1.2-00D8E6?style=for-the-badge&labelColor=0B1324&logo=github&logoColor=00D8E6" alt="Release v1.2" /></a>
+  <img src="https://img.shields.io/badge/Android-7.0%2B%20(API%2024)-00D8E6?style=for-the-badge&labelColor=0B1324&logo=android&logoColor=00D8E6" alt="Android 7.0+ (API 24)" />
+  <img src="https://img.shields.io/badge/16KB-Page%20Aligned-00D8E6?style=for-the-badge&labelColor=0B1324" alt="16KB Page Aligned" />
+  <img src="https://img.shields.io/badge/Unit%20Tests-335-00D8E6?style=for-the-badge&labelColor=0B1324" alt="335 Unit Tests" />
+  <img src="https://img.shields.io/badge/Telemetry-Zero-00D8E6?style=for-the-badge&labelColor=0B1324" alt="Zero Telemetry" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-00D8E6?style=for-the-badge&labelColor=0B1324" alt="License GPL-3.0" /></a>
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Platform-Android%207.0%2B%20(API%2024--36)-3DDC84?logo=android&logoColor=white" alt="Platform">
-  <img src="https://img.shields.io/badge/Kotlin-2.2-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin">
-  <img src="https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white" alt="Compose">
-  <img src="https://img.shields.io/badge/16KB%20Page%20Size-Aligned%20(Android%2015%2B)-success" alt="16KB Page Aligned">
-  <img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License">
+<p>
+  <a href="#whats-new-in-v12"><strong>What's New in v1.2</strong></a> &nbsp;•&nbsp;
+  <a href="#three-engines-one-app"><strong>Engines</strong></a> &nbsp;•&nbsp;
+  <a href="#key-features"><strong>Features</strong></a> &nbsp;•&nbsp;
+  <a href="#architecture"><strong>Architecture</strong></a> &nbsp;•&nbsp;
+  <a href="#download"><strong>Download</strong></a> &nbsp;•&nbsp;
+  <a href="#security--privacy"><strong>Security &amp; Privacy</strong></a> &nbsp;•&nbsp;
+  <a href="#build-from-source"><strong>Build</strong></a>
 </p>
 
----
+</div>
 
-## 🚀 Overview
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
-**HybridNest** is an advanced Android VPN client built from the ground up in modern Kotlin and Jetpack Compose. It unifies three distinct VPN and anti-censorship engines into a single seamless interface with zero root requirements, fail-closed split tunneling, and 16KB page-size alignment for Android 15/16+:
+**HybridNest** (`dev.rouzbeh.hybridvpn`) is an Android VPN client written in Kotlin and Jetpack Compose that runs **Cisco AnyConnect** (native OpenConnect), **WireGuard** (user-space), and **v2rayNG / Xray-core** behind a single `VpnService` and a single connection state machine. No root required, no analytics, no ads.
 
-1. **Cisco AnyConnect (`OpenConnect`)**:
-   - Native C / JNI integration with `libopenconnect` (`libstoken.so` is bundled alongside `libopenconnect.so`).
-   - Dual-channel SSL/TLS control plane (`CSTP`) and UDP datapath (`DTLS`).
-   - XML form authentication support.
-   - Configurable MTU, Dead Peer Detection (DPD), batch packet processing, and atomic socket cancellation.
+## What's New in v1.2
 
-2. **WireGuard (`gVisor Netstack`)**:
-   - User-space TCP/IP netstack outbound (`noKernelTun`) bypassing kernel TUN limitations.
-   - Pure-Kotlin RFC 7748 Curve25519 keypair generation.
-   - Comprehensive configuration import: `.conf`, `.zip` bundles, camera/gallery QR scanning, and URI deep-links.
-   - Pre-resolved endpoint IPv4 bootstrap pinning to mitigate DNS poisoning on initial handshake.
+- **`CUSTOM` Xray JSON subscriptions** — full Xray JSON configs are imported as-is, alongside `Subscription-Userinfo` (traffic / expiry) and `Profile-Title` header support and a stable, persisted subscription tab order.
+- **In-Session Kill-Switch** — when the underlying network drops mid-session, the TUN interface is kept open so tunneled traffic cannot leak, the dashboard switches to an amber *Kill-Switch Active • Waiting for network* state, and the tunnel auto-reconnects when connectivity returns. Session uptime freezes while waiting and resumes afterwards.
+- **Faster, cleaner disconnects** — removed the 3-second `v2rayNG` teardown deadlock, added a smooth disconnect transition, and `DownLink` / `UpLink` traffic counters now reliably reset on disconnect.
+- **Adaptive responsive Dashboard** — layout adapts to 3-button navigation bars and large system font scaling.
+- **Semantic, colorized Live Logs** plus redesigned update diagnostics and subscription sync animation.
+- **Unified server cards** with auto-fit single-line server names.
+- **Offline → online recovery** — the reload control is restored when offline, and data auto-refreshes once the device is back online.
 
-3. **v2rayNG (`Xray-core`)**:
-   - Embedded Gomobile `Xray-core` runtime with support for modern anti-censorship protocols: **VLESS**, **VMess**, **Trojan**, **Reality**, **XHTTP / SplitHTTP**, **WebSocket**, and **gRPC**.
-   - Tun2socks routing with TCP multiplexing (`MUX`), TLS padding, and domain-based routing rules.
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
----
+## Three Engines, One App
 
-## 🌟 Key Features
+| | **Cisco AnyConnect** | **WireGuard** | **v2rayNG / Xray** |
+|:---|:---|:---|:---|
+| **Engine** | Native `libopenconnect.so` + `libstoken.so` via a C++ JNI bridge | Xray-core gVisor netstack outbound, fully in user space (`noKernelTun = true`) | `libv2ray.aar` (Go Xray-core) |
+| **Protocols & transports** | SSL/TLS `CSTP` + toggleable UDP `DTLS`, XML form authentication | WireGuard (UDP) | VLESS, VMess, Trojan, Reality · WebSocket, gRPC, XHTTP / SplitHTTP |
+| **Tuning** | Configurable MTU (`1280–1500`) and DPD (`30–600 s`) | DNS bootstrap pinning of the peer endpoint; built-in `.ir` domain bypass via Xray routing | Built-in `.ir` domain bypass (editable); `CUSTOM` JSON keeps its own routing rules |
+| **Import & setup** | In-app profile editor | `.conf`, `.zip`, QR code, `wireguard://` URI · pure-Kotlin RFC 7748 Curve25519 (X25519) key generation | Share links, subscription URLs (incl. `CUSTOM` Xray JSON) |
+| **Android integration** | Transport sockets `protect()`ed through `VpnService`; TUN FD handed to the native core | TUN FD handed to Xray-core | TUN FD handed to Xray-core |
 
-- **Full-Screen Glass UI & Unsaved Changes Guard**:
-  - Redesigned full-screen settings (AnyConnect, WireGuard, v2rayNG, Features & Diagnostics, Check for Update, About), harmonized Server List, and Split Tunneling screen with squircle app icons.
-  - Unsaved-changes confirmation prompts across configuration screens to prevent accidental data loss.
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
-- **Per-Protocol State Persistence & Seamless Server Switching**:
-  - Remembers the last selected server per protocol and custom `v2rayNG` tab order/selection across restarts.
-  - Supports direct same-protocol server switching (`Reconnecting`) while connected without requiring manual disconnection.
+## Key Features
 
-- **Multi-Provider Parallel GeoIP Consensus**:
-  - Exit IP and country detection powered by parallel HTTPS lookups (`ipinfo.io` + `ipwho.is` with fallback tie-breaking) for accurate and resilient detection.
+**Unified VPN lifecycle & kill-switch**
+- One `HybridVpnService` + `VpnStateManager` drive all three engines with a monotonic `sessionId`, so late callbacks from a previous session are ignored instead of overwriting the current one.
+- In-session kill-switch with automatic reconnect and frozen/resumed uptime (see [What's New](#whats-new-in-v12)).
+- Remembers the last active server per protocol; switch servers within the same protocol while connected.
 
-- **Real GitHub Releases Update Check**:
-  - Queries the official GitHub Releases API on demand (proxy-aware when connected via `v2rayNG` or `WireGuard`) and opens the official release page in the browser.
+**Smart subscriptions & `CUSTOM` JSON**
+- Subscription parsing for share-link lists and `CUSTOM` Xray JSON configs.
+- `Subscription-Userinfo` and `Profile-Title` headers surfaced in a redesigned info card; stable tab order.
+- Batch and single-server latency tests with instant cancellation.
 
-- **Enhanced `v2rayNG` Subscription & Ping Controls**:
-  - Full-screen locking animation during subscription updates, animated batch ping cards, and instant stoppable ping on `SingleLinks` and subscription tabs.
+**Fail-closed per-app split tunneling**
+- *Allow* and *Bypass* modes with app search, *All* / *Selected* quick filters, and a *System* apps toggle.
+- Fail-closed by design: uninstalled selections never widen the policy, and an empty *Allow* list refuses to connect instead of silently going global. Full contract: [`docs/PER_APP_CONTRACT.md`](docs/PER_APP_CONTRACT.md).
 
-- **Default `.ir` Domain Bypass**:
-  - Pre-selects `.ir` for domain bypass out of the box while preserving explicit user edits and removal.
-  - Custom domain routing rules in Xray-core for low-latency direct local access without disconnecting.
+**`.ir` domain bypass & Hotspot / LAN relay** *(Xray-powered tunnels only)*
+- **`.ir` domain bypass** — enabled by default and fully editable or removable. Applied by Xray-core to `v2rayNG` URI profiles and `WireGuard`; not available for OpenConnect, and `CUSTOM` Xray JSON profiles keep their own routing rules.
+- **Hotspot / LAN proxy sharing** — opt-in (off by default), no root. Binds SOCKS5 on `0.0.0.0:10808` and HTTP on `0.0.0.0:10809` and auto-detects your LAN / hotspot IP. Works with `v2rayNG` (URI and `CUSTOM` JSON) and `WireGuard`; not with OpenConnect.
 
-- **Fail-Closed Per-App Split Tunneling**:
-  - **Allow Mode**: Only selected applications route traffic through the encrypted VPN tunnel.
-  - **Bypass Mode**: Selected applications bypass the VPN directly while all other device traffic is tunneled.
-  - Dynamic installed app scanner with real-time search, package filtering, and state persistence.
+**Adaptive cyberpunk UI & semantic Live Logs**
+- Neon-cyan dark-glass Compose UI that adapts to navigation mode and font scaling.
+- Semantic, colorized live diagnostic logs for each engine (OpenConnect / WireGuard / v2rayNG).
+- Multi-provider GeoIP exit-IP detection.
 
-- **Universal Hotspot & LAN VPN Sharing (No Root Required)**:
-  - Built-in HTTP / SOCKS5 proxy relay server running over active VPN tunnels.
-  - Automatic detection and display of active Wi-Fi / Tethering / Hotspot interface IP (e.g., `192.168.43.1`).
-  - Clear step-by-step connection guide for PCs, consoles, smart TVs, and other mobile devices on the same local network.
+**Backup / restore & on-demand updates**
+- Full profile JSON backup and restore via clipboard, guarded by an explicit warning dialog.
+- *Check for Update* queries GitHub Releases **only when you tap it** — zero background polling.
 
-- **Full JSON Profile Backup & Restore**:
-  - Export and import all VPN configurations (AnyConnect, WireGuard, and Xray-core) via structured plaintext JSON copied to or pasted from the clipboard (featuring a pre-export plaintext warning dialog and Android 13+ sensitive clipboard flag).
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
-- **Live Sanitized Diagnostic Logs**:
-  - In-app live logging console with category filtering (`ALL`, `OpenConnect`, `WireGuard`, `v2rayNG`).
-  - Producer-side real-time credential, token, and private key redaction via `LogRedactor` before any log line reaches memory or disk (Strict Log Redaction can be disabled by the user in Settings).
+## Architecture
 
-- **Android 15+ 16KB Page Size Alignment**:
-  - All native libraries (`.so`) and CMake toolchains are built and verified with `-Wl,-z,max-page-size=16384` to guarantee compatibility with Android 15/16 memory page architecture.
+<p align="center"><img src="docs/assets/architecture-neon.svg" width="100%" alt="HybridNest Architecture" /></p>
 
----
+- **UI & control plane** — Compose screens, the subscription / `CUSTOM` JSON parser, live logs, and the per-app routing policy are resolved before a session starts.
+- **Unified service** — `HybridVpnService` owns the single TUN interface and session lifecycle (monotonic `sessionId`, kill-switch, reconnect, uptime), then hands the TUN file descriptor to exactly one engine.
+- **Native engines** — all native libraries are built with `-Wl,-z,max-page-size=16384` for Android 15+ 16 KB page-size devices. Routing and DNS rules per engine are documented in [`docs/PER_APP_CONTRACT.md`](docs/PER_APP_CONTRACT.md).
 
-## 📦 Download Guide (GitHub Releases)
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
-Download the latest signed release APKs directly from [GitHub Releases](https://github.com/iRouzBeH/HybridNest/releases):
+## Download
 
-| APK File | Architecture | Description & Recommendation |
+Get the signed APKs from **[GitHub Releases](https://github.com/iRouzBeH/HybridNest/releases/latest)**:
+
+| APK | ABI | Best for |
 |:---|:---:|:---|
-| **`HybridNest-v1.1-arm64-v8a.apk`** | `arm64-v8a` | **Recommended (Modern Phones)**<br>Optimized for 64-bit ARM devices (95%+ of Android smartphones manufactured since 2018). Provides the smallest download size and maximum CPU performance. |
-| **`HybridNest-v1.1-armeabi-v7a.apk`** | `armeabi-v7a` | **Older / 32-bit Phones**<br>Targeted for older 32-bit ARM smartphones, legacy budget tablets, and 32-bit Android TV boxes. |
-| **`HybridNest-v1.1-universal.apk`** | Multi-ABI | **Universal (All ARM Devices)**<br>Contains native binaries for both 32-bit and 64-bit architectures. Recommended if you are unsure of your device architecture or redistributing across multiple hardware types. |
+| **`HybridNest-v1.2-arm64-v8a.apk`** ⭐ | `arm64-v8a` | **Recommended** — modern 64-bit ARM phones. Smallest download. |
+| `HybridNest-v1.2-armeabi-v7a.apk` | `armeabi-v7a` | Older 32-bit ARM phones, budget tablets, and 32-bit Android TV boxes. |
+| `HybridNest-v1.2-universal.apk` | `arm64-v8a` + `armeabi-v7a` | Unsure of your device ABI — contains both. |
 
-> [!TIP]
-> Download the `SHA256SUMS.txt` file from [GitHub Releases](https://github.com/iRouzBeH/HybridNest/releases) to verify the file integrity of your downloaded APK.
+Verify file integrity with the `SHA256SUMS.txt` published alongside each release:
 
----
-
-## 🛠️ Building from Source
-
-### Prerequisites
-- **JDK 17 or JDK 21**
-- **Android SDK** (API Level 36/37)
-- **Android NDK** (`26.3.11579264`)
-- **CMake** (`3.22.1+`)
-
-### 1. Clone the Repository
 ```bash
+# Run in the folder containing the downloaded APK(s) and SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt --ignore-missing
+```
+
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
+
+## Security & Privacy
+
+**Protections**
+
+| Area | What HybridNest does |
+|:---|:---|
+| Tracking | Zero analytics, telemetry, or advertising SDKs. The only Google library is ML Kit Barcode Scanning (`com.google.mlkit:barcode-scanning:17.2.0`), bundled and used on-device for QR scanning. |
+| Backups | `android:allowBackup="false"` plus explicit `backup_rules.xml` / `data_extraction_rules.xml` exclusions for the `cybernest_database` and SharedPreferences (no cloud backup, no device transfer). |
+| Logs | Producer-side `LogRedactor` scrubs passwords, tokens, and keys before log lines are stored (enabled by default, can be turned off in Settings). The native C++ `on_progress` callback **always** masks OpenConnect auth headers and cookies in place, regardless of that setting. |
+| Clipboard export | Profile export shows an explicit plaintext warning dialog first, and the clipboard entry is flagged `ClipDescription.EXTRA_IS_SENSITIVE` on Android 13+. |
+| Update checks | GitHub Releases is contacted only when you tap *Check for Update* — no background polling. |
+| Split tunneling | Per-app routing is fail-closed ([contract](docs/PER_APP_CONTRACT.md)). |
+
+> [!WARNING]
+> **Transparent trade-offs — please read before use**
+> - **Plaintext local storage:** saved profiles and credentials (e.g. OpenConnect passwords, WireGuard private keys) are stored **unencrypted** in the local Room database and SharedPreferences inside Android's private app storage.
+> - **OpenConnect accepts any server certificate:** the OpenConnect engine currently **auto-accepts untrusted / self-signed peer TLS certificates** (`on_validate_peer_cert` returns `0`) for compatibility with private servers. It does not protect you against a man-in-the-middle on the AnyConnect control channel.
+> - **Cleartext HTTP is allowed:** `android:usesCleartextTraffic="true"` is enabled for HTTP 204 ping probes, plain-HTTP subscription URLs, and the last-resort GeoIP fallback (`ip-api.com`). The primary GeoIP providers (`ipinfo.io`, `ipwho.is`) are queried in parallel over HTTPS.
+> - **LAN relay is unauthenticated:** while Hotspot / LAN sharing is enabled, any device on the same local network can use the SOCKS5 / HTTP proxy. It is off by default.
+
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
+
+## Build from Source
+
+<details>
+<summary><strong>Toolchain & build commands</strong></summary>
+
+<br />
+
+| Component | Version |
+|:---|:---|
+| JDK | **17+** to run Gradle / AGP `9.5.3` (Android Studio's bundled JBR works); sources compile to **Java 11** |
+| Kotlin / KSP | `2.2.10` / `2.3.6` |
+| Compose BOM | `2026.02.01` |
+| Compile SDK / Target SDK / Min SDK | `37` / `36` / `24` |
+| Android NDK | `26.3.11579264` |
+| CMake | `3.22.1` |
+
+```bash
+# Linux — use Android Studio's bundled JBR if `java` is not on PATH
+export JAVA_HOME="/opt/android-studio/jbr"
+
 git clone https://github.com/iRouzBeH/HybridNest.git
 cd HybridNest
-```
 
-### 2. Run JVM Unit Tests
-```bash
+# Run the unit test suite
 ./gradlew testDebugUnitTest
-```
 
-### 3. Build Release APKs
-To produce signed release APKs, ensure `keystore.properties` is configured in the root directory:
-```properties
-storeFile=hybridnest-release.jks
-storePassword=YourStorePassword
-keyAlias=YourKeyAlias
-keyPassword=YourKeyPassword
-```
+# Debug build
+./gradlew assembleDebug
 
-Run the Gradle release assembly:
-```bash
+# Release build — requires your own signing config in keystore.properties
 ./gradlew assembleRelease
 ```
-The resulting split APKs will be output to `app/build/outputs/apk/release/`:
-- `app-arm64-v8a-release.apk`
-- `app-armeabi-v7a-release.apk`
-- `app-universal-release.apk`
 
----
+Release builds produce ABI-split APKs in `app/build/outputs/apk/release/` named `app-arm64-v8a-release.apk`, `app-armeabi-v7a-release.apk`, and `app-universal-release.apk`. They are renamed to `HybridNest-v1.2-*.apk` only when published as release assets.
 
-## 🔒 Security & Privacy
+</details>
 
-- **No Analytics / Telemetry**: HybridNest includes no analytics, telemetry, or advertising SDKs. It uses Google ML Kit Barcode Scanning (`com.google.mlkit:barcode-scanning`) strictly for on-device QR code scanning.
-- **Log Sanitation**: `LogRedactor` prevents credentials, PSKs, tokens, and authorization headers from ever being rendered or exported (Strict Log Redaction can be disabled by the user in Settings).
+<p align="center"><img src="docs/assets/divider-neon.svg" width="100%" alt="" /></p>
 
----
+<div align="center">
 
-## ⚠️ Known Limitations
+**HybridNest** is free software licensed under the [GNU General Public License v3.0](LICENSE).
 
-1. **Local Plaintext Credential Storage**: Profile credentials (OpenConnect passwords and WireGuard private keys) are stored in plaintext in the local Room database inside the Android app private sandbox (`allowBackup="false"` with Android cloud backup and device transfer excluded).
-2. **Plaintext Profile Export via Clipboard**: Profile export produces unencrypted (plaintext) JSON copied to the clipboard (guarded by a pre-export confirmation warning dialog and flagged with `EXTRA_IS_SENSITIVE` on Android 13+).
-3. **User-Configurable Log Redaction**: Strict Log Redaction can be disabled by the user in Settings.
+[Report an Issue](https://github.com/iRouzBeH/HybridNest/issues) &nbsp;•&nbsp; [Releases](https://github.com/iRouzBeH/HybridNest/releases) &nbsp;•&nbsp; [Changelog](CHANGELOG.md)
 
----
-
-## 📄 License
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See the [LICENSE](LICENSE) file for details.
+</div>

@@ -1,0 +1,72 @@
+name: Feature request
+description: Suggest a new feature or an improvement for HybridNest.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! Please check the [README](https://github.com/iRouzBeH/HybridNest#readme) and existing issues first — the feature may already exist or be under discussion.
+
+        **Privacy reminder:** do not include passwords, private keys, subscription tokens, or real server addresses in examples.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Cisco AnyConnect (OpenConnect)
+        - WireGuard
+        - v2rayNG / Xray
+        - Subscriptions / CUSTOM JSON
+        - Split tunneling / routing
+        - Kill-switch / reconnect
+        - UI / UX
+        - Live Logs / diagnostics
+        - Security / privacy
+        - Build / documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What are you trying to do, and what is missing or painful today?
+      placeholder: "When I switch networks, I want to ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe how you would like it to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other apps / approaches you have tried.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, screenshots, links to protocol specs, or related issues.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this has not been requested before.
+          required: true

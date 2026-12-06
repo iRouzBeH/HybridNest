@@ -104,24 +104,26 @@ object V2RayManager {
         }
     }
 
-    @Synchronized
     fun stopCore() {
+        val stopStartMs = System.currentTimeMillis()
         Log.d(TAG, "XRAY: Stopping core...")
-        val c = coreController
-        if (c == null) {
-            Log.w(TAG, "XRAY: stopCore() called but coreController is already null")
-            return
+        val c = synchronized(this) {
+            coreController ?: run {
+                Log.w(TAG, "XRAY: stopCore() called but coreController is already null")
+                return
+            }
         }
 
-        val thread = Thread {
-            try { 
+        val thread = Thread({
+            try {
                 Log.d(TAG, "XRAY: Calling stopLoop()...")
-                c.stopLoop() 
-                Log.d(TAG, "XRAY: stopLoop() returned")
-            } catch (t: Throwable) { 
-                Log.e(TAG, "XRAY: stopLoop failed", t) 
+                c.stopLoop()
+                val elapsed = System.currentTimeMillis() - stopStartMs
+                Log.d(TAG, "XRAY: stopLoop() returned in ${elapsed}ms")
+            } catch (t: Throwable) {
+                Log.e(TAG, "XRAY: stopLoop failed", t)
             } finally {
-                synchronized(V2RayManager) {
+                synchronized(this@V2RayManager) {
                     if (coreController === c) {
                         Log.d(TAG, "XRAY: Explicitly clearing coreController and running flag AFTER stopLoop")
                         coreController = null
@@ -129,12 +131,26 @@ object V2RayManager {
                     }
                 }
             }
-        }
+        }, "xray-stop-thread")
         thread.start()
         try {
-            thread.join(3000)
+            thread.join(2000L)
         } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
             Log.w(TAG, "XRAY: Wait for stopLoop interrupted", e)
+        }
+        if (thread.isAlive) {
+            val elapsed = System.currentTimeMillis() - stopStartMs
+            Log.w(TAG, "XRAY: stopLoop() still running after ${elapsed}ms; clearing controller state")
+            synchronized(this) {
+                if (coreController === c) {
+                    coreController = null
+                    running.set(false)
+                }
+            }
+        } else {
+            val elapsed = System.currentTimeMillis() - stopStartMs
+            Log.d(TAG, "XRAY: Core stopped in ${elapsed}ms")
         }
     }
 

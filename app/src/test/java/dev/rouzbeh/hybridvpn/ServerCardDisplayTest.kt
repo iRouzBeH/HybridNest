@@ -87,4 +87,79 @@ class ServerCardDisplayTest {
         assertEquals("WireGuard", ServerCardDisplay.formatWireGuardSubtitle(""))
         assertEquals("WireGuard", ServerCardDisplay.formatWireGuardSubtitle("   "))
     }
+
+    @Test
+    fun `formatV2raySubtitle formats CUSTOM Xray JSON and standard share links without leaking secrets`() {
+        val customVlessXhttp = """
+            {
+              "outbounds": [
+                {
+                  "tag": "proxy",
+                  "protocol": "vless",
+                  "settings": {"vnext": [{"address": "secret.example.com", "port": 443, "users": [{"id": "secret-uuid"}]}]},
+                  "streamSettings": {"network": "xhttp", "security": "reality"}
+                }
+              ]
+            }
+        """.trimIndent()
+        val customSubtitle = ServerCardDisplay.formatV2raySubtitle(customVlessXhttp)
+        assertEquals("CUSTOM • VLESS • XHTTP • REALITY", customSubtitle)
+        assertFalse(customSubtitle.contains("secret-uuid"))
+        assertFalse(customSubtitle.contains("{"))
+
+        val customSs = """{"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"1.2.3.4","port":8388}]}}]}"""
+        assertEquals("CUSTOM • SS", ServerCardDisplay.formatV2raySubtitle(customSs))
+
+        assertEquals(
+            "VLESS • XHTTP • REALITY",
+            ServerCardDisplay.formatV2raySubtitle("vless://uuid@host:443?type=xhttp&security=reality#DE")
+        )
+        assertEquals(
+            "TROJAN • WS • TLS",
+            ServerCardDisplay.formatV2raySubtitle("trojan://pass@host:443?type=ws&security=tls#TR")
+        )
+        val vmessB64 = java.util.Base64.getEncoder().encodeToString(
+            """{"ps":"Test","add":"1.2.3.4","port":443,"net":"ws","tls":"tls"}""".toByteArray(Charsets.UTF_8)
+        )
+        assertEquals("VMESS • WS • TLS", ServerCardDisplay.formatV2raySubtitle("vmess://$vmessB64"))
+        assertEquals("SHADOWSOCKS", ServerCardDisplay.formatV2raySubtitle("ss://abc@1.2.3.4:8388#SS"))
+    }
+
+    @Test
+    fun `formatV2raySubtitle compacts verbose transports and omits NONE security`() {
+        assertEquals(
+            "VLESS • HTTPUP • TLS",
+            ServerCardDisplay.formatV2raySubtitle("vless://uuid@host:443?type=httpupgrade&security=tls#NL")
+        )
+        assertEquals(
+            "TROJAN • HTTPUP",
+            ServerCardDisplay.formatV2raySubtitle("trojan://pass@host:443?type=httpupgrade&security=none#TR")
+        )
+        assertEquals(
+            "VLESS • XHTTP • REALITY",
+            ServerCardDisplay.formatV2raySubtitle("vless://uuid@host:443?type=splithttp&security=reality#DE")
+        )
+        assertEquals(
+            "VLESS • WS • TLS",
+            ServerCardDisplay.formatV2raySubtitle("vless://uuid@host:443?type=websocket&security=tls#US")
+        )
+        val vmessHttpUpB64 = java.util.Base64.getEncoder().encodeToString(
+            """{"ps":"Test","add":"1.2.3.4","port":443,"net":"httpupgrade","tls":"none"}""".toByteArray(Charsets.UTF_8)
+        )
+        assertEquals("VMESS • HTTPUP", ServerCardDisplay.formatV2raySubtitle("vmess://$vmessHttpUpB64"))
+
+        val customHttpUp = """
+            {
+              "outbounds": [
+                {
+                  "tag": "proxy",
+                  "protocol": "vless",
+                  "settings": {"vnext": [{"address": "example.com", "port": 443, "users": [{"id": "uuid"}]}]},
+                  "streamSettings": {"network": "httpupgrade", "security": "tls"}
+                }
+              ]
+            }
+        """.trimIndent()
+        assertEquals("CUSTOM • VLESS • HTTPUP • TLS", ServerCardDisplay.formatV2raySubtitle(customHttpUp))
+    }
 }

@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -99,10 +100,12 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
@@ -149,6 +152,24 @@ fun HybridNestDrawerContent(
     onSelectModal: (DrawerModalType) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val installedVersionName = remember(context) {
+        try {
+            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.2"
+        } catch (_: Exception) {
+            "1.2"
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -190,7 +211,7 @@ fun HybridNestDrawerContent(
                     fontFamily = SoraFamily
                 )
                 Text(
-                    text = "v1.0 • Multi-Engine Core",
+                    text = "v$installedVersionName • Multi-Engine Core",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = SoraFamily
@@ -2347,38 +2368,103 @@ fun CheckForUpdateFullScreen(
         }
 
         // Build & Native Core Diagnostics Card
+        val primaryAbi = remember {
+            Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() } ?: "arm64-v8a"
+        }
         SettingsSectionCard(
             title = "Build & Native Core Diagnostics",
             subtitle = "Verified compilation targets & bundled native libraries"
         ) {
-            DiagnosticKeyValueRow(
-                label = "Package Identifier",
-                value = context.packageName
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 2x2 Balanced Metric Tile Grid
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DiagnosticMetricTile(
+                        label = "Installed Version",
+                        primaryValue = "v$versionName",
+                        secondaryCaption = "Build $versionCode",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    DiagnosticMetricTile(
+                        label = "Target Platform",
+                        primaryValue = "Target SDK 36",
+                        secondaryCaption = "Compile SDK 37",
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
 
-            DiagnosticKeyValueRow(
-                label = "Installed Version",
-                value = "v$versionName (Build $versionCode)"
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    DiagnosticMetricTile(
+                        label = "Memory Alignment",
+                        primaryValue = "16KB Aligned",
+                        secondaryCaption = "Android 15+",
+                        valueColor = PrimaryCyan,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    DiagnosticMetricTile(
+                        label = "Device ABI",
+                        primaryValue = primaryAbi,
+                        secondaryCaption = "Runtime Arch",
+                        isMonospace = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
 
-            DiagnosticKeyValueRow(
-                label = "Target Platform",
-                value = "Compile SDK 37 • Target SDK 36"
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
+                // Full-Width Package Identifier Card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.035f))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "PACKAGE IDENTIFIER",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = SoraFamily,
+                        letterSpacing = 0.9.sp
+                    )
+                    Text(
+                        text = context.packageName,
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(textDirection = TextDirection.Ltr)
+                    )
+                }
 
-            DiagnosticKeyValueRow(
-                label = "Page Size Alignment",
-                value = "16KB Page Aligned (Android 15+)"
-            )
-            HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
-
-            DiagnosticKeyValueRow(
-                label = "Native Engines",
-                value = "libopenconnect.so, libstoken.so, libv2ray.aar"
-            )
+                // Full-Width Native Engines Card
+                NativeEnginesDiagnosticCard(
+                    engines = listOf("libopenconnect.so", "libstoken.so", "libv2ray.aar")
+                )
+            }
         }
     }
 }
@@ -2557,25 +2643,109 @@ fun AboutFullScreen(
 }
 
 @Composable
-private fun DiagnosticKeyValueRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+private fun DiagnosticMetricTile(
+    label: String,
+    primaryValue: String,
+    secondaryCaption: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = Color.White,
+    isMonospace: Boolean = false
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.035f))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Text(
-            text = label,
+            text = label.uppercase(),
             color = Color(0xFF94A3B8),
-            fontSize = 12.sp,
-            fontFamily = SoraFamily
-        )
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-            text = value,
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
             fontFamily = SoraFamily,
+            letterSpacing = 0.7.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = primaryValue,
+            color = valueColor,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = if (isMonospace) FontFamily.Monospace else SoraFamily,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(textDirection = TextDirection.Ltr)
+        )
+        Text(
+            text = secondaryCaption,
+            color = Color(0xFF64748B),
+            fontSize = 11.sp,
+            fontFamily = SoraFamily,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeEnginesDiagnosticCard(engines: List<String>) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.White.copy(alpha = 0.035f))
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "BUNDLED NATIVE ENGINES",
+            color = Color(0xFF94A3B8),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = SoraFamily,
+            letterSpacing = 0.9.sp
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            engines.forEach { engineName ->
+                NativeEnginePill(name = engineName)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NativeEnginePill(name: String) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(PrimaryCyan.copy(alpha = 0.08f))
+            .border(1.dp, PrimaryCyan.copy(alpha = 0.24f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF10B981))
+        )
+        Text(
+            text = name,
+            color = Color(0xFFE2E8F0),
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            softWrap = false,
             style = TextStyle(textDirection = TextDirection.Ltr)
         )
     }

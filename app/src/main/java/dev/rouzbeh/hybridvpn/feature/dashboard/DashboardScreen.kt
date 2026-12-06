@@ -26,6 +26,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +41,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -70,6 +72,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -91,10 +94,13 @@ import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.material3.Button
@@ -133,6 +139,7 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
@@ -150,11 +157,15 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -386,6 +397,7 @@ fun DashboardScreen(
     val pingResult by viewModel.pingResult.collectAsStateWithLifecycle()
     val selectedProtocol by viewModel.selectedProtocol.collectAsStateWithLifecycle()
     val isConnectivityDegraded by viewModel.connectivityDegraded.collectAsStateWithLifecycle()
+    val isWaitingForNetwork by viewModel.isWaitingForNetwork.collectAsStateWithLifecycle()
     val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
     val isPerAppEnabled by viewModel.isPerAppEnabled.collectAsStateWithLifecycle()
     val isBypassMode by viewModel.isBypassMode.collectAsStateWithLifecycle()
@@ -395,6 +407,7 @@ fun DashboardScreen(
     val v2rayPingingProfileIds by viewModel.v2rayPingingProfileIds.collectAsStateWithLifecycle()
     val v2rayTabOrder by viewModel.v2rayTabOrder.collectAsStateWithLifecycle()
     val v2raySelectedTab by viewModel.v2raySelectedTab.collectAsStateWithLifecycle()
+    val subscriptionHeaderMetas by viewModel.subscriptionHeaderMetas.collectAsStateWithLifecycle()
     val singleLinksPingProgress by viewModel.singleLinksPingProgress.collectAsStateWithLifecycle()
     val subscriptionUpdateState by viewModel.subscriptionUpdateState.collectAsStateWithLifecycle()
 
@@ -456,6 +469,7 @@ fun DashboardScreen(
                 connectionState = connectionState,
                 networkInfo = networkInfo,
                 isConnectivityDegraded = isConnectivityDegraded,
+                isWaitingForNetwork = isWaitingForNetwork,
                 filteredProfiles = filteredProfiles,
                 activeProfile = activeProfile,
                 displayedActiveProfile = displayedActiveProfile,
@@ -498,6 +512,7 @@ fun DashboardScreen(
                 v2rayPingingProfileIds = v2rayPingingProfileIds,
                 v2rayTabOrder = v2rayTabOrder,
                 v2raySelectedTab = v2raySelectedTab,
+                subscriptionHeaderMetas = subscriptionHeaderMetas,
                 singleLinksPingProgress = singleLinksPingProgress,
                 onStopSingleLinksPing = { viewModel.stopV2rayPing(V2rayTabOrderResolver.SINGLE_LINKS_TAB) },
                 onSelectV2rayTab = { viewModel.selectV2rayTab(it) },
@@ -558,6 +573,7 @@ fun DashboardContent(
     connectionState: ConnectionState,
     networkInfo: NetworkInfo,
     isConnectivityDegraded: Boolean = false,
+    isWaitingForNetwork: Boolean = false,
     filteredProfiles: List<VpnProfile>,
     activeProfile: VpnProfile?,
     displayedActiveProfile: VpnProfile? = activeProfile,
@@ -590,6 +606,7 @@ fun DashboardContent(
     v2rayPingingProfileIds: Set<Int> = emptySet(),
     v2rayTabOrder: List<String> = emptyList(),
     v2raySelectedTab: String = V2rayTabOrderResolver.SINGLE_LINKS_TAB,
+    subscriptionHeaderMetas: Map<String, SubscriptionHeaderMeta> = emptyMap(),
     singleLinksPingProgress: PingProgress? = null,
     onStopSingleLinksPing: () -> Unit = {},
     onSelectV2rayTab: (String) -> Unit = {},
@@ -739,6 +756,7 @@ fun DashboardContent(
             v2rayPingingProfileIds = v2rayPingingProfileIds,
             v2rayTabOrder = v2rayTabOrder,
             v2raySelectedTab = v2raySelectedTab,
+            subscriptionHeaderMetas = subscriptionHeaderMetas,
             singleLinksPingProgress = singleLinksPingProgress,
             onStopSingleLinksPing = onStopSingleLinksPing,
             onSelectV2rayTab = onSelectV2rayTab,
@@ -783,48 +801,63 @@ fun DashboardContent(
                     isConnectivityDegraded &&
                     activeProtocolName == "WireGuard"
                 val density = LocalDensity.current
-                val cardWidth = (maxWidth - 32.dp).coerceAtLeast(280.dp)
-                val minHealthyCardHeight = (cardWidth / 1.60f).coerceIn(205.dp, 240.dp)
-                val gapCount = if (showWireGuardDegradedHint) 7 else 6
-                val fixedNonCardHeight = 492.dp + if (showWireGuardDegradedHint) 44.dp else 0.dp
-                val spaceForGapsAndPadding = maxHeight - fixedNonCardHeight - minHealthyCardHeight
-                val minRequiredGapSpace = (gapCount * 8).dp + 8.dp
-                val fullComfortGapSpace = (gapCount * 16).dp + 12.dp
-                val needsScroll = spaceForGapsAndPadding < minRequiredGapSpace || density.fontScale > 1.15f
-                val bottomPadding = when {
-                    needsScroll -> 12.dp
-                    spaceForGapsAndPadding >= fullComfortGapSpace -> 12.dp
-                    else -> 8.dp
+                val layoutMetrics = remember(
+                    maxWidth,
+                    maxHeight,
+                    density.fontScale,
+                    showWireGuardDegradedHint
+                ) {
+                    DashboardLayoutMetrics.calculate(
+                        availableWidthDp = maxWidth.value,
+                        availableHeightDp = maxHeight.value,
+                        systemFontScale = density.fontScale,
+                        hasExtraWarningBanner = showWireGuardDegradedHint
+                    )
                 }
-                val itemSpacing = when {
-                    needsScroll -> 12.dp
-                    spaceForGapsAndPadding >= fullComfortGapSpace -> 16.dp
-                    else -> ((spaceForGapsAndPadding - bottomPadding) / gapCount).coerceIn(8.dp, 16.dp)
+                val dashboardDensity = remember(density.density, layoutMetrics.clampedFontScale) {
+                    Density(density = density.density, fontScale = layoutMetrics.clampedFontScale)
                 }
+                val needsScroll = layoutMetrics.enableVerticalScroll
+                val itemSpacing = layoutMetrics.sectionGapDp.dp
+                val horizontalPadding = layoutMetrics.horizontalPaddingDp.dp
+                val gridGap = if (layoutMetrics.horizontalPaddingDp < 14f) 12.dp else 16.dp
+                val minHealthyCardHeight = layoutMetrics.networkCardMinHeightDp.dp
                 val columnModifier = if (needsScroll) {
                     Modifier
                         .fillMaxSize()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = bottomPadding)
+                        .padding(
+                            start = horizontalPadding,
+                            end = horizontalPadding,
+                            top = layoutMetrics.topPaddingDp.dp,
+                            bottom = layoutMetrics.bottomPaddingDp.dp
+                        )
                 } else {
                     Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = bottomPadding)
+                        .padding(
+                            start = horizontalPadding,
+                            end = horizontalPadding,
+                            top = layoutMetrics.topPaddingDp.dp,
+                            bottom = layoutMetrics.bottomPaddingDp.dp
+                        )
                 }
 
+                CompositionLocalProvider(LocalDensity provides dashboardDensity) {
                 Column(
                     modifier = columnModifier,
                     verticalArrangement = Arrangement.spacedBy(itemSpacing)
                 ) {
-                    // 1. TOP HEADER (Replaces the weight-based spacer)
+                    // 1. TOP HEADER
                     TopHeader(
                         onStopVpn = { onStopVpn(context) },
                         connectionState = connectionState,
                         hasActiveProfile = activeProfile != null,
                         onLiveLogClick = { showLiveLogScreen = true },
-                        onOpenDrawer = onOpenDrawer
+                        onOpenDrawer = onOpenDrawer,
+                        barHeight = layoutMetrics.topBarHeightDp.dp,
+                        topPadding = 0.dp,
+                        horizontalGap = gridGap
                     )
 
                     // 2. Network Info Card
@@ -838,12 +871,14 @@ fun DashboardContent(
                         },
                         networkInfo = networkInfo,
                         connectionState = connectionState,
+                        isWaitingForNetwork = isWaitingForNetwork,
                         onMoreClick = {
                             val intent =
                                 Intent(Intent.ACTION_VIEW, "https://browserleaks.com/ip".toUri())
                             context.startActivity(intent)
                         },
-                        onRetryClick = onRetryIpFetch
+                        onRetryClick = onRetryIpFetch,
+                        isCompact = layoutMetrics.isCompact
                     )
 
                     androidx.compose.animation.AnimatedVisibility(
@@ -875,7 +910,9 @@ fun DashboardContent(
                                     fontSize = 12.sp,
                                     lineHeight = 16.sp,
                                     fontFamily = SoraFamily,
-                                    fontWeight = FontWeight.Medium
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -887,7 +924,9 @@ fun DashboardContent(
                     uploadSpeed = speed.second,
                     downloadRaw = rawSpeed.first,
                     uploadRaw = rawSpeed.second,
-                    connectionState = connectionState
+                    connectionState = connectionState,
+                    rowHeight = layoutMetrics.metricsRowHeightDp.dp,
+                    horizontalGap = gridGap
                 )
 
                 // NEW: App Routing / Split Tunneling Button.
@@ -899,6 +938,7 @@ fun DashboardContent(
                 RoutingSelectorButton(
                     currentMode = currentMode,
                     isEnabled = isUiUnlocked,
+                    rowHeight = layoutMetrics.splitCardHeightDp.dp,
                     onClick = {
                         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
                             LockActionOutcome.ALLOW -> {
@@ -916,6 +956,7 @@ fun DashboardContent(
                 ProtocolSelector(
                     selectedProtocol = currentProtocolDisplay,
                     isEnabled = isUiUnlocked,
+                    rowHeight = layoutMetrics.protocolRowHeightDp.dp,
                     onProtocolSelected = {
                         if (it == currentProtocolDisplay) return@ProtocolSelector
                         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
@@ -936,6 +977,7 @@ fun DashboardContent(
                     selectedProtocol = currentProtocolDisplay,
                     hasProfiles = filteredProfiles.isNotEmpty(),
                     isEnabled = isUiUnlocked,
+                    rowHeight = layoutMetrics.serverRowHeightDp.dp,
                     onClick = { showServerListSheet = true },
                     onAddClick = {
                         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
@@ -951,92 +993,202 @@ fun DashboardContent(
                 )
 
                 // 6. Bottom Grid (4 boxes: Status, Ping, Uptime, Power)
+                val statusFontSize = if (layoutMetrics.bottomGridHeightDp < 138f) 15.sp else 17.sp
+                val subTileFontSize = if (layoutMetrics.bottomGridHeightDp < 138f) 14.sp else 16.sp
+                val bottomTileGap = if (layoutMetrics.isCompact) 6.dp else 8.dp
+                val powerIconSize = if (layoutMetrics.bottomGridHeightDp < 138f) 52.dp else 60.dp
+
+                val killSwitchAmber = Color(0xFFFBBF24)
+                val isConnected = connectionState == ConnectionState.CONNECTED
+                val isConnecting =
+                    connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING
+                val isDisconnecting = ConnectionLockGuard.isDisconnectingAnimationActive(connectionState)
+                val isKillSwitchWaiting = isConnected && isWaitingForNetwork
+                val pulseAlpha by rememberInfiniteTransition(label = "btn_pulse")
+                    .animateFloat(
+                        initialValue = 0.3f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+                        label = "pulse"
+                    )
+
+                val statusBoxBorderColor by animateColorAsState(
+                    targetValue = when {
+                        isKillSwitchWaiting -> killSwitchAmber.copy(alpha = 0.65f)
+                        connectionState == ConnectionState.CONNECTING -> PrimaryCyan.copy(alpha = 0.35f)
+                        connectionState == ConnectionState.RECONNECTING -> Color(0xFFFFD700).copy(alpha = 0.45f)
+                        connectionState == ConnectionState.DISCONNECTING -> Color(0xFFFF5252).copy(alpha = 0.45f)
+                        connectionState == ConnectionState.CANCELING || connectionState == ConnectionState.CANCELLED -> Color.White.copy(alpha = 0.35f)
+                        connectionState == ConnectionState.ERROR || connectionState == ConnectionState.FAILED -> Color(0xFFFF5252).copy(alpha = 0.55f)
+                        else -> BorderGlass
+                    },
+                    animationSpec = tween(260),
+                    label = "statusBoxBorder"
+                )
+                val statusBoxBgColor by animateColorAsState(
+                    targetValue = when {
+                        isKillSwitchWaiting -> killSwitchAmber.copy(alpha = 0.12f)
+                        connectionState == ConnectionState.CONNECTING -> PrimaryCyan.copy(alpha = 0.06f)
+                        connectionState == ConnectionState.RECONNECTING -> Color(0xFFFFD700).copy(alpha = 0.08f)
+                        connectionState == ConnectionState.DISCONNECTING -> Color(0xFFFF5252).copy(alpha = 0.08f)
+                        connectionState == ConnectionState.CANCELING || connectionState == ConnectionState.CANCELLED -> Color.White.copy(alpha = 0.06f)
+                        connectionState == ConnectionState.ERROR || connectionState == ConnectionState.FAILED -> Color(0xFFFF5252).copy(alpha = 0.10f)
+                        else -> SurfaceGlass
+                    },
+                    animationSpec = tween(260),
+                    label = "statusBoxBg"
+                )
+                val subTileBgColor by animateColorAsState(
+                    targetValue = if (isKillSwitchWaiting) killSwitchAmber.copy(alpha = 0.12f) else SurfaceGlass,
+                    animationSpec = tween(260),
+                    label = "subTileBg"
+                )
+                val subTileBorderColor by animateColorAsState(
+                    targetValue = if (isKillSwitchWaiting) killSwitchAmber.copy(alpha = 0.65f) else BorderGlass,
+                    animationSpec = tween(260),
+                    label = "subTileBorder"
+                )
+                val pingTextColor by animateColorAsState(
+                    targetValue = if (isKillSwitchWaiting) killSwitchAmber else Color(0xFF00D8E6),
+                    animationSpec = tween(260),
+                    label = "pingTextColor"
+                )
+                val uptimeActiveColor by animateColorAsState(
+                    targetValue = if (isKillSwitchWaiting) killSwitchAmber else Color(0xFF00D8E6),
+                    animationSpec = tween(260),
+                    label = "uptimeActiveColor"
+                )
+                val uptimeBaseColor by animateColorAsState(
+                    targetValue = if (isKillSwitchWaiting) killSwitchAmber.copy(alpha = 0.72f) else Color.White,
+                    animationSpec = tween(260),
+                    label = "uptimeBaseColor"
+                )
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(160.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp)
+                        .height(layoutMetrics.bottomGridHeightDp.dp),
+                    horizontalArrangement = Arrangement.spacedBy(gridGap)
                 ) {
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(bottomTileGap)
                     ) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(SurfaceGlass)
-                                .border(1.dp, BorderGlass, RoundedCornerShape(16.dp)),
+                                .background(statusBoxBgColor)
+                                .border(1.dp, statusBoxBorderColor, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             AnimatedContent(
-                                targetState = canConnect to connectionState,
+                                targetState = Triple(canConnect, connectionState, isKillSwitchWaiting),
                                 transitionSpec = {
-                                    fadeIn(animationSpec = tween(160)) togetherWith fadeOut(animationSpec = tween(120))
+                                    fadeIn(animationSpec = tween(220)) togetherWith fadeOut(animationSpec = tween(160))
                                 },
                                 contentAlignment = Alignment.Center,
                                 label = "StatusCardTransition"
-                            ) { (targetCanConnect, targetConnectionState) ->
+                            ) { (targetCanConnect, targetConnectionState, targetKillSwitchWaiting) ->
                                 if (!targetCanConnect) {
                                     Text(
                                         text = "Select Server",
                                         color = Color.Gray,
-                                        fontSize = 16.sp,
+                                        fontSize = subTileFontSize,
                                         fontWeight = FontWeight.Bold,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                } else if (targetKillSwitchWaiting) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(killSwitchAmber.copy(alpha = 0.35f + 0.65f * pulseAlpha))
+                                        )
+                                        Text(
+                                            text = "Waiting...",
+                                            color = killSwitchAmber,
+                                            fontSize = statusFontSize,
+                                            fontWeight = FontWeight.Black,
+                                            fontFamily = SoraFamily,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 } else {
                                     when (targetConnectionState) {
                                         ConnectionState.CONNECTED -> Text(
                                             text = "Connected",
                                             color = Color(0xFF00D8E6),
-                                            fontSize = 18.sp,
+                                            fontSize = statusFontSize,
                                             fontWeight = FontWeight.Black,
-                                            fontFamily = SoraFamily
+                                            fontFamily = SoraFamily,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
 
                                         ConnectionState.CONNECTING -> ShimmerText(
                                             "Connecting",
                                             Color.Gray.copy(alpha = 0.5f),
-                                            PrimaryCyan
+                                            PrimaryCyan,
+                                            fontSize = statusFontSize
                                         )
 
                                         ConnectionState.RECONNECTING -> ShimmerText(
                                             "Reconnecting",
                                             Color.Gray.copy(alpha = 0.5f),
-                                            Color(0xFFFFD700)
+                                            Color(0xFFFFD700),
+                                            fontSize = statusFontSize
                                         )
 
                                         ConnectionState.DISCONNECTING -> ShimmerText(
                                             "Disconnecting",
                                             Color.Gray.copy(alpha = 0.5f),
-                                            Color(0xFFFF5252)
+                                            Color(0xFFFF5252),
+                                            fontSize = statusFontSize
                                         )
 
                                         ConnectionState.CANCELING, ConnectionState.CANCELLED -> ShimmerText(
                                             "Canceling",
                                             Color.Gray.copy(alpha = 0.5f),
-                                            Color.White
+                                            Color.White,
+                                            fontSize = statusFontSize
                                         )
 
                                         ConnectionState.ERROR, ConnectionState.FAILED -> Text(
                                             text = "Failed",
                                             color = Color(0xFFFF5252),
-                                            fontSize = 18.sp,
+                                            fontSize = statusFontSize,
                                             fontWeight = FontWeight.Black,
-                                            fontFamily = SoraFamily
+                                            fontFamily = SoraFamily,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
 
                                         else -> {
                                             Text(
                                                 text = "Ready",
                                                 color = Color.White,
-                                                fontSize = 18.sp,
+                                                fontSize = statusFontSize,
                                                 fontWeight = FontWeight.Black,
-                                                fontFamily = SoraFamily
+                                                fontFamily = SoraFamily,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
@@ -1049,50 +1201,83 @@ fun DashboardContent(
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(SurfaceGlass)
-                                .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
-                                .clickable { onTestPing() },
+                                .background(subTileBgColor)
+                                .border(1.dp, subTileBorderColor, RoundedCornerShape(16.dp))
+                                .clickable(enabled = !isKillSwitchWaiting) { onTestPing() }
+                                .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            val isTesting = remember(pingResult, connectionState) {
-                                pingResult?.contains("Testing") == true || (connectionState == ConnectionState.CONNECTED && pingResult == null)
+                            val isTesting = remember(pingResult, connectionState, isKillSwitchWaiting) {
+                                !isKillSwitchWaiting &&
+                                    (pingResult?.contains("Testing") == true || (connectionState == ConnectionState.CONNECTED && pingResult == null))
                             }
                             val pValue = remember(pingResult) {
                                 pingResult?.filter { it.isDigit() }?.toIntOrNull() ?: -1
                             }
-                            val pText =
-                                remember(pValue) { if (pValue != -1) "${pValue}ms" else "Ping" }
-                            val pColor = Color(0xFF00D8E6) // PrimaryCyan fixed color
+                            val pText = remember(pValue, isKillSwitchWaiting) {
+                                if (isKillSwitchWaiting) "Ping" else if (pValue != -1) "${pValue}ms" else "Ping"
+                            }
 
                             if (isTesting) {
                                 ShimmerText(
                                     "Testing",
                                     Color.Gray.copy(alpha = 0.5f),
                                     PrimaryCyan,
-                                    16.sp
+                                    subTileFontSize
                                 )
                             } else {
                                 Text(
                                     text = pText,
-                                    color = pColor,
+                                    color = pingTextColor,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 16.sp,
-                                    fontFamily = SoraFamily
+                                    fontSize = subTileFontSize,
+                                    fontFamily = SoraFamily,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
                         val uptimeSecs by uptimeFlow.collectAsState()
-                        val formattedTime = remember(uptimeSecs, connectionState) {
-                            if (connectionState != ConnectionState.CONNECTED) {
-                                buildAnnotatedString { append("00:02:00".replace(Regex("\\d"), "0")) } // "00:00:00" effectively, but matching length
-                            } else if (uptimeSecs == -1L) {
+                        val frozenUptimeMs by VpnStateManager.frozenUptimeMs.collectAsStateWithLifecycle()
+                        val connectionStartTimeMs by VpnStateManager.connectionStartTimeFlow.collectAsStateWithLifecycle()
+                        var tickCounter by remember { mutableStateOf(0L) }
+                        LaunchedEffect(connectionState, frozenUptimeMs, connectionStartTimeMs) {
+                            if (frozenUptimeMs == null &&
+                                connectionState == ConnectionState.CONNECTED &&
+                                connectionStartTimeMs > 0L
+                            ) {
+                                while (true) {
+                                    val elapsedMs = (System.currentTimeMillis() - connectionStartTimeMs).coerceAtLeast(0L)
+                                    val delayMs = (1000L - (elapsedMs % 1000L)).coerceIn(50L, 1000L)
+                                    delay(delayMs)
+                                    tickCounter++
+                                }
+                            }
+                        }
+                        val showActiveUptime = connectionState == ConnectionState.CONNECTED || frozenUptimeMs != null
+                        val effectiveUptimeSecs = remember(tickCounter, connectionState, frozenUptimeMs, connectionStartTimeMs, uptimeSecs) {
+                            val frozen = frozenUptimeMs
+                            when {
+                                frozen != null -> (frozen / 1000L).coerceAtLeast(0L)
+                                connectionState == ConnectionState.CONNECTED && connectionStartTimeMs > 0L ->
+                                    ((System.currentTimeMillis() - connectionStartTimeMs) / 1000L).coerceAtLeast(0L)
+                                connectionState == ConnectionState.CONNECTED -> uptimeSecs
+                                else -> 0L
+                            }
+                        }
+                        val formattedTime = remember(effectiveUptimeSecs, showActiveUptime, uptimeActiveColor, uptimeBaseColor) {
+                            if (!showActiveUptime) {
+                                buildAnnotatedString {
+                                    withStyle(SpanStyle(color = Color.White)) { append("00:00:00") }
+                                }
+                            } else if (effectiveUptimeSecs == -1L) {
                                 buildAnnotatedString { append("Syncing") }
                             } else {
-                                val h = uptimeSecs / 3600
-                                val m = (uptimeSecs % 3600) / 60
-                                val s = uptimeSecs % 60
-                                val activeColor = Color(0xFF00D8E6)
+                                val h = effectiveUptimeSecs / 3600
+                                val m = (effectiveUptimeSecs % 3600) / 60
+                                val s = effectiveUptimeSecs % 60
 
                                 fun androidx.compose.ui.text.AnnotatedString.Builder.appendTimeUnit(
                                     value: Long,
@@ -1100,23 +1285,23 @@ fun DashboardContent(
                                 ) {
                                     val str = String.format(java.util.Locale.US, "%02d", value)
                                     if (forceColorAll) {
-                                        withStyle(SpanStyle(color = activeColor)) { append(str) }
+                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
                                     } else if (value == 0L) {
-                                        withStyle(SpanStyle(color = Color.White)) { append(str) }
+                                        withStyle(SpanStyle(color = uptimeBaseColor)) { append(str) }
                                     } else if (value < 10L) {
-                                        withStyle(SpanStyle(color = Color.White)) { append(str[0].toString()) }
-                                        withStyle(SpanStyle(color = activeColor)) { append(str[1].toString()) }
+                                        withStyle(SpanStyle(color = uptimeBaseColor)) { append(str[0].toString()) }
+                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str[1].toString()) }
                                     } else {
-                                        withStyle(SpanStyle(color = activeColor)) { append(str) }
+                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
                                     }
                                 }
 
                                 buildAnnotatedString {
                                     appendTimeUnit(h, forceColorAll = false)
-                                    withStyle(SpanStyle(color = Color.White)) { append(":") }
-                                    appendTimeUnit(m, forceColorAll = uptimeSecs >= 3600)
-                                    withStyle(SpanStyle(color = Color.White)) { append(":") }
-                                    appendTimeUnit(s, forceColorAll = uptimeSecs >= 60)
+                                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
+                                    appendTimeUnit(m, forceColorAll = effectiveUptimeSecs >= 3600)
+                                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
+                                    appendTimeUnit(s, forceColorAll = effectiveUptimeSecs >= 60)
                                 }
                             }
                         }
@@ -1125,62 +1310,76 @@ fun DashboardContent(
                                 .weight(1f)
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(SurfaceGlass)
-                                .border(1.dp, BorderGlass, RoundedCornerShape(16.dp)),
+                                .background(subTileBgColor)
+                                .border(1.dp, subTileBorderColor, RoundedCornerShape(16.dp))
+                                .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            if (uptimeSecs == -1L) {
+                            if (showActiveUptime && effectiveUptimeSecs == -1L) {
                                 ShimmerText(
                                     "Syncing",
                                     Color.Gray.copy(alpha = 0.5f),
                                     PrimaryCyan,
-                                    16.sp
+                                    subTileFontSize
                                 )
                             } else {
                                 Text(
                                     text = formattedTime,
-                                    fontSize = 16.sp,
+                                    fontSize = subTileFontSize,
                                     fontWeight = FontWeight.Bold,
-                                    fontFamily = SoraFamily
+                                    fontFamily = SoraFamily,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
                     }
 
-                    val isConnected = connectionState == ConnectionState.CONNECTED
-                    val isConnecting =
-                        connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING
-                    val isDisconnecting = ConnectionLockGuard.isDisconnectingAnimationActive(connectionState)
                     val selectionLocked by VpnStateManager.selectionLocked.collectAsStateWithLifecycle()
                     val isConnectEnabled =
                         (canConnect && !isConnecting && !isDisconnecting && !selectionLocked) || isConnected || isConnecting || isDisconnecting
 
-                    val btnColor = when (connectionState) {
-                        ConnectionState.DISCONNECTING -> Color(0xFFFF5252)
-                        ConnectionState.CANCELING -> Color.White
+                    val targetBtnAccent = when {
+                        isKillSwitchWaiting -> killSwitchAmber
+                        connectionState == ConnectionState.DISCONNECTING -> Color(0xFFFF5252)
+                        connectionState == ConnectionState.CANCELING -> Color.White
                         else -> PrimaryCyan
                     }
 
-                    val pulseAlpha by rememberInfiniteTransition(label = "btn_pulse")
-                        .animateFloat(
-                            initialValue = 0.3f,
-                            targetValue = 1f,
-                            animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
-                            label = "pulse"
-                        )
-
                     val animatedBtnBgColor by animateColorAsState(
-                        targetValue = if (isConnected || isDisconnecting) btnColor.copy(
-                            alpha = 0.15f
-                        ) else SurfaceGlass,
-                        animationSpec = tween(durationMillis = 300),
+                        targetValue = when {
+                            isKillSwitchWaiting -> killSwitchAmber.copy(alpha = 0.16f)
+                            isConnected || isDisconnecting -> targetBtnAccent.copy(alpha = 0.15f)
+                            else -> SurfaceGlass
+                        },
+                        animationSpec = tween(durationMillis = 260),
                         label = "btnBgColor"
                     )
                     val animatedBorderColor by animateColorAsState(
-                        targetValue = if (isConnected || isDisconnecting) btnColor else BorderGlass,
-                        animationSpec = tween(durationMillis = 300),
+                        targetValue = when {
+                            isKillSwitchWaiting -> killSwitchAmber
+                            isConnected || isDisconnecting -> targetBtnAccent
+                            else -> BorderGlass
+                        },
+                        animationSpec = tween(durationMillis = 260),
                         label = "borderColor"
                     )
+                    val animatedIconColor by animateColorAsState(
+                        targetValue = when {
+                            isKillSwitchWaiting -> killSwitchAmber
+                            isConnected || isDisconnecting || isConnecting -> targetBtnAccent
+                            else -> Color.White
+                        },
+                        animationSpec = tween(durationMillis = 260),
+                        label = "iconColor"
+                    )
+
+                    val effectiveBorderColor = if (isKillSwitchWaiting) {
+                        animatedBorderColor.copy(alpha = 0.45f + 0.55f * pulseAlpha)
+                    } else {
+                        animatedBorderColor
+                    }
 
                     Box(
                         modifier = Modifier
@@ -1188,7 +1387,11 @@ fun DashboardContent(
                             .fillMaxHeight()
                             .clip(RoundedCornerShape(24.dp))
                             .background(animatedBtnBgColor)
-                            .border(1.dp, animatedBorderColor, RoundedCornerShape(24.dp))
+                            .border(
+                                width = if (isKillSwitchWaiting) 1.5.dp else 1.dp,
+                                color = effectiveBorderColor,
+                                shape = RoundedCornerShape(24.dp)
+                            )
                             .clickable(enabled = isConnectEnabled) {
                                 if (isDisconnecting) {
                                     return@clickable
@@ -1207,17 +1410,34 @@ fun DashboardContent(
                             },
                         contentAlignment = Alignment.Center
                     ) {
+                        if (isKillSwitchWaiting) {
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .background(
+                                        Brush.radialGradient(
+                                            colors = listOf(
+                                                killSwitchAmber.copy(alpha = 0.16f + 0.14f * pulseAlpha),
+                                                Color.Transparent
+                                            )
+                                        )
+                                    )
+                            )
+                        }
                         Icon(
                             imageVector = Icons.Default.PowerSettingsNew,
                             contentDescription = "Power",
-                            tint = if (isConnected) btnColor
-                            else if (isDisconnecting || isConnecting) btnColor.copy(
-                                alpha = pulseAlpha
-                            )
-                            else Color.White,
-                            modifier = Modifier.size(64.dp)
+                            tint = when {
+                                isKillSwitchWaiting -> animatedIconColor.copy(alpha = 0.55f + 0.45f * pulseAlpha)
+                                isConnected -> animatedIconColor
+                                isDisconnecting || isConnecting -> animatedIconColor.copy(alpha = pulseAlpha)
+                                else -> animatedIconColor
+                            },
+                            modifier = Modifier.size(powerIconSize)
                         )
                     }
+                }
+                }
                 }
 
                 if (showAddServerSheet) {
@@ -1310,7 +1530,6 @@ fun DashboardContent(
                     }
                 }
             }
-            }
             CustomGlassToast(
                 message = dashboardToastMessage,
                 modifier = Modifier.align(Alignment.BottomCenter)
@@ -1333,6 +1552,7 @@ fun DashboardContent(
                     editingProfile = editingProfile,
                     onAdd = onAddServer,
                     onUpdate = onUpdateServer,
+                    onDelete = onDeleteServer,
                     onClose = { editingProfile = null },
                     onShowToast = onShowToast,
                     onImportWireGuardUri = onImportWireGuardUri
@@ -1461,6 +1681,7 @@ fun ServerSelectorButton(
     selectedProtocol: VpnProtocolDisplay,
     hasProfiles: Boolean,
     isEnabled: Boolean,
+    rowHeight: Dp = 64.dp,
     onClick: () -> Unit,
     onAddClick: () -> Unit
 ) {
@@ -1481,7 +1702,7 @@ fun ServerSelectorButton(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp),
+            .height(rowHeight),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1509,9 +1730,12 @@ fun ServerSelectorButton(
                     text = "Server List",
                     color = TextSecondary,
                     fontSize = 10.sp,
-                    fontFamily = SoraFamily
+                    fontFamily = SoraFamily,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(if (rowHeight < 56.dp) 2.dp else 4.dp))
                 AnimatedContent(
                     targetState = serverText to (activeProfile != null && activeProfile.protocol == selectedProtocol.title),
                     transitionSpec = {
@@ -1544,14 +1768,14 @@ fun ServerSelectorButton(
                 imageVector = Icons.Default.Dns,
                 contentDescription = "Server",
                 tint = PrimaryCyan,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(if (rowHeight < 56.dp) 22.dp else 24.dp)
             )
         }
 
         // Right: Add (+) Button Box
         Box(
             modifier = Modifier
-                .size(64.dp)
+                .size(rowHeight)
                 .clip(RoundedCornerShape(16.dp))
                 .background(SurfaceGlass)
                 .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
@@ -1624,7 +1848,7 @@ fun ServerListSheetContent(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(profiles) { profile ->
-                    val isSelected = !isSubscriptionInfoName(profile.name) && profile.id == activeProfile?.id
+                    val isSelected = profile.id == activeProfile?.id
                     ServerItemCard(
                         profile = profile, isSelected = isSelected,
                         connectionState = connectionState,
@@ -1642,15 +1866,6 @@ fun ServerListSheetContent(
                                     onShowDisconnectWarning("Cannot switch server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
                                 }
                                 ServerSelectOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
-                            }
-                        },
-                        onDelete = {
-                            when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                                LockActionOutcome.ALLOW -> onDelete(profile)
-                                LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                    onShowDisconnectWarning("Cannot delete server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
-                                }
-                                LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                             }
                         },
                         onEdit = {
@@ -1733,9 +1948,7 @@ private fun normalizeStyledText(input: String): String {
 }
 
 /**
- * True when a profile name carries subscription volume/time tokens and should be
- * rendered as an info card (never selectable, never pinged). Shared between the
- * UI list and the ViewModel so both agree on what counts as an info card.
+ * True when a profile name carries subscription volume/time tokens.
  */
 internal fun isSubscriptionInfoName(name: String): Boolean {
     return InfoRemarkClassifier.classify(name) != null
@@ -1762,12 +1975,79 @@ internal fun parseSubscriptionMeta(names: List<String>): SubscriptionMeta? {
     return piece?.toSubscriptionMeta()
 }
 
-/** Strips the subscription volume/time tokens from [name] and returns the cleaned remainder. */
-private fun extractSubscriptionMetaFromName(name: String): String {
-    return name.replace(Regex("[👤📊📆🧑‍💼📅⏳🕒|¦—–\\[\\]]"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-        .ifBlank { "Subscription Info" }
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun AutoFitSingleLineText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = TextPrimary,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+    fontFamily: FontFamily = SoraFamily,
+    candidateFontSizes: List<TextUnit> = listOf(14.sp, 13.2.sp, 12.4.sp, 11.6.sp)
+) {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val baseStyle = remember(color, fontWeight, fontFamily) {
+        TextStyle(
+            color = color,
+            fontWeight = fontWeight,
+            fontFamily = fontFamily
+        )
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        val maxWidthPx = constraints.maxWidth
+        val (resolvedFontSize, needsMarquee) = remember(
+            text,
+            maxWidthPx,
+            baseStyle,
+            candidateFontSizes,
+            density.density,
+            density.fontScale
+        ) {
+            if (maxWidthPx <= 0 || maxWidthPx == Constraints.Infinity) {
+                (candidateFontSizes.firstOrNull() ?: 14.sp) to false
+            } else {
+                var chosen: TextUnit? = null
+                for (candidate in candidateFontSizes) {
+                    val result = textMeasurer.measure(
+                        text = text,
+                        style = baseStyle.copy(fontSize = candidate),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                    if (result.size.width <= maxWidthPx) {
+                        chosen = candidate
+                        break
+                    }
+                }
+                if (chosen != null) {
+                    chosen to false
+                } else {
+                    (candidateFontSizes.lastOrNull() ?: 11.6.sp) to true
+                }
+            }
+        }
+
+        Text(
+            text = text,
+            style = baseStyle.copy(fontSize = resolvedFontSize),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            modifier = if (needsMarquee) {
+                Modifier.basicMarquee(
+                    iterations = Int.MAX_VALUE,
+                    initialDelayMillis = 1600,
+                    repeatDelayMillis = 2400,
+                    velocity = 28.dp
+                )
+            } else {
+                Modifier
+            }
+        )
+    }
 }
 
 @Composable
@@ -1776,13 +2056,10 @@ fun ServerItemCard(
     isSelected: Boolean,
     connectionState: ConnectionState,
     onClick: () -> Unit,
-    onDelete: (() -> Unit)? = null,
     onEdit: (() -> Unit)? = null,
     onPingClick: () -> Unit = {},
     onShowToast: (String) -> Unit = {},
     onShowDisconnectWarning: (String) -> Unit = {},
-    subscriptionMeta: SubscriptionMeta? = null,
-    subscriptionLabel: String = "Subscription",
     isExternalPinging: Boolean = false
 ) {
     val haptic = LocalHapticFeedback.current
@@ -1799,20 +2076,19 @@ fun ServerItemCard(
 
     val flagRegex = remember { Regex("[\\uD83C\\uDDE6-\\uD83C\\uDDFF]{2}") }
     val flags = remember(profile.name) { flagRegex.findAll(profile.name).map { it.value }.toList() }
-    // The caller may pass an aggregated meta (e.g. volume and time live in
-    // different profile names within the same sub group); otherwise parse the
-    // single profile name.
-    val meta = subscriptionMeta ?: remember(profile.name) { parseSubscriptionMeta(profile.name) }
-    val isSubscriptionInfoCard = meta != null && (meta.usedStr.isNotBlank() || meta.daysRaw != null)
-    val rawClean = remember(profile.name, isSubscriptionInfoCard) {
-        val stripped = if (isSubscriptionInfoCard) extractSubscriptionMetaFromName(profile.name) else profile.name.replace(flagRegex, "").trim()
+    val infoDisplayName = remember(profile.name, profile.protocol, profile.username) {
+        if (profile.protocol == "v2rayNG" && profile.username.startsWith("sub:")) {
+            InfoRemarkClassifier.formatInfoConfigDisplayName(profile.name)
+        } else {
+            null
+        }
+    }
+    val rawClean = remember(profile.name) {
+        val stripped = profile.name.replace(flagRegex, "").trim()
         // Apply font normalization (optional stylized -> plain) but keep emojis
         normalizeStyledText(stripped).trim()
     }
-    // For subscription info cards keep the ID part if present, else fallback
-    val displayName = remember(rawClean, isSubscriptionInfoCard, subscriptionLabel) {
-        if (isSubscriptionInfoCard && rawClean.isBlank()) subscriptionLabel else rawClean
-    }
+    val displayName = infoDisplayName ?: rawClean
 
     val context = LocalContext.current
     val countryCodes = remember(flags) {
@@ -1844,21 +2120,20 @@ fun ServerItemCard(
                 RoundedCornerShape(18.dp)
             )
             .then(
-                when {
-                    // Subscription volume/time cards are informational only — never selectable.
-                    isSubscriptionInfoCard -> Modifier
-                    // Servers that failed their ping (-1) can't be selected for connecting.
-                    profile.ping == -1L -> Modifier.clickable {
+                // Servers that failed their ping (-1) can't be selected for connecting.
+                if (profile.ping == -1L) {
+                    Modifier.clickable {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onShowToast("This server is unreachable right now\nPick another server or retest its ping.")
                     }
-                    else -> Modifier.clickable {
+                } else {
+                    Modifier.clickable {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onClick()
                     }
                 }
             )
-            .padding(start = 16.dp, end = 10.dp, top = 18.dp, bottom = 18.dp)
+            .padding(horizontal = 12.dp, vertical = 14.dp)
     ) {
         var isPinging by remember { mutableStateOf(false) }
         LaunchedEffect(profile.ping) {
@@ -1866,17 +2141,14 @@ fun ServerItemCard(
         }
         val effectiveIsPinging = isPinging || isExternalPinging
 
-        // Subscription info cards (volume/time) don't show the protocol/v2rayNG logo
-        // — removing it frees up room for the meta row and keeps the card minimal.
-        if (!isSubscriptionInfoCard) {
         val hasFlag = flagBitmaps.isNotEmpty()
         val boxModifier = if (hasFlag) {
             Modifier
-                .size(width = 56.dp, height = 36.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .size(width = 44.dp, height = 29.dp)
+                .clip(RoundedCornerShape(6.dp))
         } else {
             Modifier
-                .size(44.dp)
+                .size(42.dp)
                 .clip(RoundedCornerShape(11.dp))
         }
 
@@ -1955,74 +2227,84 @@ fun ServerItemCard(
                 }
             }
         }
-        Spacer(modifier = Modifier.width(14.dp))
-        }
+        val hasPingPill = profile.protocol == "v2rayNG"
+        val useInlineEdit = hasPingPill && onEdit != null
+        val isControlLocked = ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW
+        Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            if (!isSubscriptionInfoCard) {
-                Text(
-                    text = displayName,
-                    color = TextPrimary,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    fontFamily = SoraFamily,
-                    lineHeight = 18.sp
-                )
-            }
-            // Subscription info card: only volume + time row. No name, no VLESS/TCP.
-            if (isSubscriptionInfoCard) {
-                SubscriptionMetaRow(meta = meta!!)
-            }
-            if (!isSubscriptionInfoCard) {
-                Spacer(modifier = Modifier.height(3.dp))
-                val subTitle = remember(profile.serverAddress, profile.protocol) {
-                    when (profile.protocol) {
-                        "v2rayNG" -> {
-                            try {
-                                val config = profile.serverAddress
-                                val protocol = config.substringBefore("://").uppercase()
-                                when (protocol.lowercase()) {
-                                    "vless", "trojan" -> {
-                                        val type = Regex("type=([^&#]+)").find(config)?.groupValues?.get(1)?.uppercase() ?: "TCP"
-                                        val security = Regex("security=([^&#]+)").find(config)?.groupValues?.get(1)?.uppercase()
-                                        val secString = if (!security.isNullOrBlank() && security != "NONE") " / $security" else ""
-                                        "$protocol / $type$secString"
+            if (useInlineEdit) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AutoFitSingleLineText(
+                        text = displayName,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = SoraFamily,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
+                                    LockActionOutcome.ALLOW -> onEdit?.invoke()
+                                    LockActionOutcome.SHOW_LOCK_WARNING -> {
+                                        onShowDisconnectWarning("Cannot edit server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
                                     }
-                                    "vmess" -> {
-                                        val b64 = config.substringAfter("vmess://")
-                                        val decoded = String(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
-                                        val json = org.json.JSONObject(decoded)
-                                        val net = json.optString("net", "TCP").uppercase()
-                                        val tls = json.optString("tls", "").uppercase()
-                                        val tlsString = if (tls.isNotBlank() && tls != "NONE") " / $tls" else ""
-                                        "VMESS / $net$tlsString"
-                                    }
-                                    else -> protocol
+                                    LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                                 }
-                            } catch (e: Exception) {
-                                profile.serverAddress.substringBefore("://").uppercase()
-                            }
-                        }
-                        "WireGuard" -> ServerCardDisplay.formatWireGuardSubtitle(profile.serverAddress)
-                        else -> profile.serverAddress
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit",
+                            tint = if (isControlLocked) Color.DarkGray else PrimaryCyan.copy(alpha = 0.85f),
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                 }
-                Text(
-                    text = subTitle,
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    fontFamily = SoraFamily
+            } else {
+                AutoFitSingleLineText(
+                    text = displayName,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = SoraFamily,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
+            Spacer(modifier = Modifier.height(3.dp))
+            val subTitle = remember(profile.serverAddress, profile.protocol) {
+                when (profile.protocol) {
+                    "v2rayNG" -> ServerCardDisplay.formatV2raySubtitle(profile.serverAddress)
+                    "WireGuard" -> ServerCardDisplay.formatWireGuardSubtitle(profile.serverAddress)
+                    else -> profile.serverAddress
+                }
+            }
+            Text(
+                text = subTitle,
+                color = TextSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                fontFamily = SoraFamily
+            )
         }
+        Spacer(modifier = Modifier.width(8.dp))
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (profile.protocol == "v2rayNG" && !isSubscriptionInfoCard) {
+            if (hasPingPill) {
                 Box(
                     modifier = Modifier
+                        .width(68.dp)
                         .height(32.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color.Black.copy(alpha = 0.30f))
@@ -2034,7 +2316,7 @@ fun ServerItemCard(
                             }
                             onPingClick()
                         }
-                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     AnimatedContent(
@@ -2043,6 +2325,7 @@ fun ServerItemCard(
                             fadeIn(animationSpec = tween(220, delayMillis = 90)) togetherWith
                                     fadeOut(animationSpec = tween(90))
                         },
+                        contentAlignment = Alignment.Center,
                         label = "ping_animation"
                     ) { loading ->
                         if (loading) {
@@ -2067,59 +2350,42 @@ fun ServerItemCard(
                             Text(
                                 text = pText,
                                 color = pColor,
-                                fontSize = 13.sp,
+                                fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = SoraFamily,
-                                maxLines = 1
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
                             )
                         }
                     }
                 }
-                Spacer(modifier = Modifier.width(10.dp))
             }
-            // Subscription info card: no "Info" chip, no ping badge, no VLESS/TCP — only the volume+time row.
-            if (onEdit != null && !isSubscriptionInfoCard) {
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                            LockActionOutcome.ALLOW -> onEdit()
-                            LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                onShowDisconnectWarning("Cannot edit server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
+            if (!useInlineEdit && onEdit != null) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .border(1.dp, Color.White.copy(alpha = 0.10f), CircleShape)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
+                                LockActionOutcome.ALLOW -> onEdit()
+                                LockActionOutcome.SHOW_LOCK_WARNING -> {
+                                    onShowDisconnectWarning("Cannot edit server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
+                                }
+                                LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                             }
-                            LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
-                        }
-                    },
-                    modifier = Modifier.size(36.dp)
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Edit,
                         contentDescription = "Edit",
-                        tint = if (ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW) Color.DarkGray else TextSecondary.copy(alpha = 0.65f),
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-            }
-
-            if (onDelete != null && !isSubscriptionInfoCard) {
-                IconButton(
-                    onClick = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                            LockActionOutcome.ALLOW -> onDelete()
-                            LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                onShowDisconnectWarning("Cannot delete server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
-                            }
-                            LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
-                        }
-                    },
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Delete,
-                        contentDescription = "Delete",
-                        tint = if (ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW) Color.DarkGray else Color(0xFFFF3B30).copy(alpha = 0.75f),
-                        modifier = Modifier.size(19.dp)
+                        tint = if (isControlLocked) Color.DarkGray else PrimaryCyan.copy(alpha = 0.85f),
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
@@ -2128,92 +2394,138 @@ fun ServerItemCard(
 }
 
 @Composable
-private fun SubscriptionMetaRow(meta: SubscriptionMeta) {
-    val volumeText = when {
-        meta.usedStr.isNotBlank() && meta.totalStr.isNotBlank() -> "${meta.usedStr} / ${meta.totalStr}"
-        meta.usedStr.isNotBlank() -> meta.usedStr
-        meta.totalStr.isNotBlank() -> meta.totalStr
-        else -> null
+private fun SubscriptionBannerCard(meta: SubscriptionBannerMeta) {
+    val hasTraffic = meta.usedStr != null || meta.totalStr != null || meta.remainingStr != null || meta.isUnlimitedTraffic
+    val hasTime = !meta.timeDisplay.isNullOrBlank()
+    val progressFraction = meta.usageFraction
+    val progressColor = when {
+        progressFraction == null -> PrimaryCyan
+        progressFraction > 0.90f -> Color(0xFFFF6B6B)
+        progressFraction >= 0.75f -> Color(0xFFFFB74D)
+        else -> PrimaryCyan
     }
-    val daysText = meta.daysRaw
-    // Volume + time text only, no icons. The divider sits between them with even,
-    // modest spacing — the row sizes to its content so the gap around the divider
-    // stays tight and the box grows/shrinks with how far the two texts reach.
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color.Black.copy(alpha = 0.32f))
-            .border(1.dp, BorderGlass.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF0F172A).copy(alpha = 0.85f))
+            .border(1.dp, PrimaryCyan.copy(alpha = 0.22f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        if (volumeText != null) {
-            val volAnnotated = buildAnnotatedString {
-                var i = 0
-                val s = volumeText
-                while (i < s.length) {
-                    // Color "GB", "MB", "TB", "KB", "B" and "." in cyan
-                    if (s.startsWith("GB", i) || s.startsWith("MB", i) || s.startsWith("TB", i) || s.startsWith("KB", i)) {
-                        withStyle(SpanStyle(color = PrimaryCyan)) { append(s.substring(i, i + 2)) }
-                        i += 2
-                    } else if (s[i] == '.') {
-                        withStyle(SpanStyle(color = PrimaryCyan)) { append(".") }
-                        i++
-                    } else {
-                        // Collect digits and other chars
-                        val start = i
-                        while (i < s.length && !s.startsWith("GB", i) && !s.startsWith("MB", i) && !s.startsWith("TB", i) && !s.startsWith("KB", i) && s[i] != '.') {
-                            i++
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = if (hasTraffic && hasTime) Arrangement.SpaceBetween else Arrangement.Center,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (hasTraffic) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = if (hasTime) Modifier.weight(1f) else Modifier
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DataUsage,
+                        contentDescription = null,
+                        tint = PrimaryCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    val trafficAnnotated = buildAnnotatedString {
+                        when {
+                            meta.usedStr != null && meta.totalStr != null -> {
+                                withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
+                                    append(meta.usedStr)
+                                }
+                                withStyle(SpanStyle(color = TextSecondary)) {
+                                    append(" / ${meta.totalStr}")
+                                }
+                            }
+                            meta.remainingStr != null -> {
+                                withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
+                                    append(meta.remainingStr)
+                                }
+                                withStyle(SpanStyle(color = PrimaryCyan)) {
+                                    append(" Left")
+                                }
+                            }
+                            meta.isUnlimitedTraffic -> {
+                                if (meta.usedStr != null) {
+                                    withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
+                                        append(meta.usedStr)
+                                    }
+                                    withStyle(SpanStyle(color = TextSecondary)) {
+                                        append(" / ")
+                                    }
+                                }
+                                withStyle(SpanStyle(color = PrimaryCyan, fontWeight = FontWeight.SemiBold)) {
+                                    append("Unlimited")
+                                }
+                            }
+                            meta.usedStr != null -> {
+                                withStyle(SpanStyle(color = Color.White, fontWeight = FontWeight.SemiBold)) {
+                                    append(meta.usedStr)
+                                }
+                            }
                         }
-                        withStyle(SpanStyle(color = Color.White)) { append(s.substring(start, i)) }
                     }
+                    Text(
+                        text = trafficAnnotated,
+                        fontSize = 13.5.sp,
+                        fontFamily = SoraFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
-            Text(
-                text = volAnnotated,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = SoraFamily,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+
+            if (hasTraffic && hasTime) {
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .width(1.dp)
+                        .height(16.dp)
+                        .background(Color.White.copy(alpha = 0.12f))
+                )
+            }
+
+            if (hasTime) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Schedule,
+                        contentDescription = null,
+                        tint = if (meta.isExpired) Color(0xFFFF6B6B) else PrimaryCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = meta.timeDisplay!!,
+                        color = if (meta.isExpired) Color(0xFFFF6B6B) else Color.White,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = SoraFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
-        if (volumeText != null && daysText != null) {
-            Box(
+
+        if (progressFraction != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { progressFraction },
                 modifier = Modifier
-                    .padding(horizontal = 12.dp)
-                    .width(1.dp)
-                    .height(18.dp)
-                    .background(TextSecondary.copy(alpha = 0.22f))
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = progressColor,
+                trackColor = Color.White.copy(alpha = 0.08f),
+                strokeCap = StrokeCap.Round,
+                gapSize = 0.dp,
+                drawStopIndicator = {}
             )
-        }
-        if (daysText != null) {
-            // Split days text: the number stays white, "Day"/"Days" goes cyan.
-            val dayAnnotated = buildAnnotatedString {
-                val num = meta.daysNum ?: ""
-                val unit = daysText.removePrefix(num).trim()
-                if (num.isNotBlank()) {
-                    withStyle(SpanStyle(color = Color.White)) { append(num) }
-                    if (unit.isNotBlank()) {
-                        withStyle(SpanStyle(color = PrimaryCyan)) { append(" $unit") }
-                    }
-                } else {
-                    withStyle(SpanStyle(color = Color.White)) { append(daysText) }
-                }
-            }
-            Text(
-                text = dayAnnotated,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Black,
-                fontFamily = SoraFamily,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        if (volumeText == null && daysText == null) {
-            Text("Subscription", color = TextSecondary, fontSize = 14.sp, fontFamily = SoraFamily)
         }
     }
 }
@@ -2224,11 +2536,13 @@ fun SpeedTrackerRow(
     uploadSpeed: String,
     downloadRaw: Long,
     uploadRaw: Long,
-    connectionState: ConnectionState
+    connectionState: ConnectionState,
+    rowHeight: Dp = 56.dp,
+    horizontalGap: Dp = 16.dp
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(), // Removed the 8.dp horizontal padding
-        horizontalArrangement = Arrangement.spacedBy(16.dp)
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(horizontalGap)
     ) {
         SpeedItem(
             label = "DownLink",
@@ -2237,7 +2551,9 @@ fun SpeedTrackerRow(
             icon = Icons.Default.FileDownload,
             color = PrimaryCyan,
             connectionState = connectionState,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .height(rowHeight)
         )
         SpeedItem(
             label = "UpLink",
@@ -2246,7 +2562,9 @@ fun SpeedTrackerRow(
             icon = Icons.Default.FileUpload,
             color = PrimaryCyan,
             connectionState = connectionState,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .height(rowHeight)
         )
     }
 }
@@ -2269,7 +2587,7 @@ fun SpeedItem(
             .clip(RoundedCornerShape(12.dp))
             .background(SurfaceGlass)
             .border(1.dp, rxTxBorderColor, RoundedCornerShape(12.dp))
-            .padding(vertical = 8.dp, horizontal = 12.dp),
+            .padding(vertical = 4.dp, horizontal = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -2277,9 +2595,12 @@ fun SpeedItem(
             text = label,
             color = TextSecondary,
             fontSize = 11.sp,
-            fontFamily = SoraFamily
+            fontFamily = SoraFamily,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(3.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
@@ -2311,7 +2632,10 @@ fun SpeedText(speedBytesLong: Long, tint: Color) {
         color = tint,
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
-        fontFamily = SoraFamily
+        fontFamily = SoraFamily,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis
     )
 }
 
@@ -2331,9 +2655,12 @@ private fun formatBytesToSpeed(bytes: Long): String {
 fun ProtocolSelector(
     selectedProtocol: VpnProtocolDisplay,
     isEnabled: Boolean,
+    rowHeight: Dp = 74.dp,
     onProtocolSelected: (VpnProtocolDisplay) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val iconSize = if (rowHeight < 66.dp) 20.dp else 24.dp
+    val labelGap = if (rowHeight < 66.dp) 4.dp else 6.dp
 
     Row(
         modifier = Modifier
@@ -2357,8 +2684,10 @@ fun ProtocolSelector(
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
                 modifier = Modifier
                     .weight(1f)
+                    .height(rowHeight)
                     .clip(RoundedCornerShape(16.dp))
                     .background(bgColor)
                     .border(
@@ -2370,21 +2699,24 @@ fun ProtocolSelector(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         onProtocolSelected(protocol)
                     }
-                    .padding(vertical = 12.dp, horizontal = 4.dp)
+                    .padding(horizontal = 4.dp)
             ) {
                 Icon(
                     painter = painterResource(id = protocol.iconResId),
                     contentDescription = protocol.title,
                     tint = iconColor,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(iconSize)
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(labelGap))
                 Text(
                     text = if (protocol.title == "OpenConnect") "AnyConnect" else protocol.title,
                     color = textColor,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    fontFamily = SoraFamily
+                    fontFamily = SoraFamily,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -2399,6 +2731,7 @@ fun AddServerSheetContent(
     editingProfile: VpnProfile? = null,
     onAdd: (String, String, String, String, String) -> Unit,
     onUpdate: (VpnProfile) -> Unit,
+    onDelete: ((VpnProfile) -> Unit)? = null,
     onClose: () -> Unit,
     onShowToast: (String) -> Unit,
     onImportWireGuardUri: ((android.net.Uri) -> Unit)? = null
@@ -2407,6 +2740,8 @@ fun AddServerSheetContent(
     val currentProtocol = editingProfile?.protocol?.let { pName ->
         VpnProtocolDisplay.entries.find { it.title == pName }
     } ?: protocol
+
+    var showDeleteConfirmDialog by remember(editingProfile) { mutableStateOf(false) }
 
     var name by remember { mutableStateOf(editingProfile?.name ?: "") }
     var serverAddress by remember { mutableStateOf(editingProfile?.serverAddress ?: "") }
@@ -3368,6 +3703,36 @@ fun AddServerSheetContent(
                 fontFamily = SoraFamily
             )
         }
+
+        if (editingProfile != null && onDelete != null) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = { showDeleteConfirmDialog = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFFF3B30).copy(alpha = 0.12f)
+                ),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, Color(0xFFFF3B30).copy(alpha = 0.40f))
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Delete,
+                    contentDescription = "Delete Server",
+                    tint = Color(0xFFFF5252),
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Delete Server",
+                    color = Color(0xFFFF5252),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = SoraFamily
+                )
+            }
+        }
     }
 
         CustomGlassToast(
@@ -3465,6 +3830,89 @@ fun AddServerSheetContent(
             }
         }
     }
+
+    if (showDeleteConfirmDialog && editingProfile != null && onDelete != null) {
+        androidx.compose.ui.window.Dialog(
+            onDismissRequest = { showDeleteConfirmDialog = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .safeDrawingPadding()
+                        .padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(SurfaceMenu)
+                            .border(1.dp, BorderGlass, RoundedCornerShape(24.dp))
+                            .padding(24.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            Text(
+                                text = "Delete Server?",
+                                color = TextPrimary,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = SoraFamily
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "Are you sure you want to delete \"${editingProfile.name.ifBlank { "this server" }}\"? This action cannot be undone.",
+                                color = TextSecondary,
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                fontFamily = SoraFamily
+                            )
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)
+                            ) {
+                                Button(
+                                    onClick = { showDeleteConfirmDialog = false },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
+                                    border = BorderStroke(1.dp, BorderGlass),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        color = TextSecondary,
+                                        fontFamily = SoraFamily,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        showDeleteConfirmDialog = false
+                                        onDelete(editingProfile)
+                                        onClose()
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30)),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text(
+                                        text = "Delete",
+                                        color = Color.White,
+                                        fontFamily = SoraFamily,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -3487,6 +3935,9 @@ fun ShimmerText(text: String, baseColor: Color, shimmerColor: Color, fontSize: T
         fontSize = fontSize,
         fontWeight = FontWeight.Black,
         fontFamily = SoraFamily,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
         style = TextStyle(brush = brush)
     )
 }
@@ -3561,8 +4012,10 @@ fun NetworkInfoCard(
     modifier: Modifier = Modifier,
     networkInfo: NetworkInfo,
     connectionState: ConnectionState,
+    isWaitingForNetwork: Boolean = false,
     onMoreClick: () -> Unit,
-    onRetryClick: () -> Unit
+    onRetryClick: () -> Unit,
+    isCompact: Boolean = false
 ) {
     val contrastMatrix = remember {
         ColorMatrix().apply {
@@ -3575,6 +4028,17 @@ fun NetworkInfoCard(
     val isTransitioning =
         connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING || connectionState == ConnectionState.DISCONNECTING || connectionState == ConnectionState.CANCELING
     val isConnected = connectionState == ConnectionState.CONNECTED
+    val isKillSwitchWaiting = isConnected && isWaitingForNetwork
+    val cardBorderColor by animateColorAsState(
+        targetValue = if (isKillSwitchWaiting) Color(0xFFFBBF24).copy(alpha = 0.55f) else BorderGlass,
+        animationSpec = tween(260),
+        label = "networkCardBorder"
+    )
+    val killSwitchScrimAlpha by animateFloatAsState(
+        targetValue = if (isKillSwitchWaiting) 0.52f else 0f,
+        animationSpec = tween(260),
+        label = "networkCardKillSwitchScrim"
+    )
     // Always animate ("...") during transitioning and whenever the IP/location
     // is still unresolved ("Detecting...") — both after connecting and after
     // disconnecting — so the card transitions directly from "..." to the
@@ -3615,7 +4079,7 @@ fun NetworkInfoCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
             .background(SurfaceGlass)
-            .border(1.dp, BorderGlass, RoundedCornerShape(24.dp))
+            .border(1.dp, cardBorderColor, RoundedCornerShape(24.dp))
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             AnimatedContent(
@@ -3665,21 +4129,33 @@ fun NetworkInfoCard(
                     )
             )
 
+            if (killSwitchScrimAlpha > 0.005f) {
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .background(SurfaceDark.copy(alpha = killSwitchScrimAlpha))
+                )
+            }
+
             Box(modifier = Modifier
                 .matchParentSize()
-                .padding(24.dp)) {
+                .padding(if (isCompact) 16.dp else 20.dp)) {
                 // Retry / spinner at TopEnd — computed first so IP row can reserve space.
-                val hasError = networkInfo.ip == "Error" || networkInfo.location == "Failed to fetch IP" || networkInfo.location.contains("Error")
-                val isExitUnavailable = networkInfo.ip == "Unavailable" ||
-                    networkInfo.ip == "Unknown" ||
+                val hasError = networkInfo.ip.equals("Error", ignoreCase = true) ||
+                    networkInfo.location == "Failed to fetch IP" ||
+                    networkInfo.location.contains("Error", ignoreCase = true)
+                val isExitUnavailable = networkInfo.ip.equals("Unavailable", ignoreCase = true) ||
+                    networkInfo.ip.equals("Unknown", ignoreCase = true) ||
+                    networkInfo.ip.isBlank() ||
+                    networkInfo.location.equals("Unavailable", ignoreCase = true) ||
                     networkInfo.location == "VPN exit unavailable" ||
-                    networkInfo.location == "Unavailable" ||
-                    networkInfo.location.contains("VPN exit unavailable")
-                val showRetryIcon = isConnected && (hasError || isExitUnavailable) && !showLoading
-                val showSpinner = isConnected && showLoading && isUnresolved
+                    networkInfo.location.contains("VPN exit unavailable", ignoreCase = true)
+                val isUnavailableOrError = hasError || isExitUnavailable
+                val showRetryIcon = isUnavailableOrError && !showLoading
+                val showSpinner = showLoading && isUnresolved
 
-                // Reserve 28dp at end when retry/spinner is visible so IP row never overlaps it.
-                val ipRowEndPadding = if (showRetryIcon || showSpinner) 28.dp else 0.dp
+                // Reserve 44dp at end when 36dp retry button / spinner is visible so IP row never overlaps it.
+                val ipRowEndPadding = if (showRetryIcon || showSpinner) 44.dp else 0.dp
 
                 // Top: IP Address
                 // Always keep targetState a Pair<String, Boolean> so AnimatedContent
@@ -3700,6 +4176,8 @@ fun NetworkInfoCard(
                             text = if (isConnected) "Virtual IP: " else "Public IP: ",
                             color = TextSecondary,
                             fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             style = textShadow
                         )
                         if (ipState.first == "__loading__") {
@@ -3766,6 +4244,8 @@ fun NetworkInfoCard(
                             text = "Location: ",
                             color = TextSecondary,
                             fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             style = textShadow
                         )
                         if (locState.second) {
@@ -3794,25 +4274,88 @@ fun NetworkInfoCard(
                     }
                 }
 
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isKillSwitchWaiting,
+                    enter = fadeIn(tween(240)),
+                    exit = fadeOut(tween(180)),
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    val amberPulse by rememberInfiniteTransition(label = "ks_card_pulse")
+                        .animateFloat(
+                            initialValue = 0.35f,
+                            targetValue = 1f,
+                            animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+                            label = "ks_dot"
+                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xFF1F1606).copy(alpha = 0.88f))
+                            .border(1.dp, Color(0xFFFBBF24).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                            .padding(
+                                horizontal = if (isCompact) 10.dp else 12.dp,
+                                vertical = if (isCompact) 5.dp else 7.dp
+                            )
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFFBBF24).copy(alpha = amberPulse))
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = Color(0xFFFBBF24),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Kill-Switch Active • Waiting for network",
+                            color = Color(0xFFFDE68A),
+                            fontSize = if (isCompact) 11.sp else 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = SoraFamily,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
                 // Top Right: Retry / Spinner
                 if (showRetryIcon) {
-                    Icon(
-                        imageVector = Icons.Default.Refresh,
-                        contentDescription = "Retry Fetch IP",
-                        tint = PrimaryCyan,
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(22.dp)
-                            .bounceClick { onRetryClick() }
-                    )
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.28f))
+                            .border(1.dp, PrimaryCyan.copy(alpha = 0.35f), CircleShape)
+                            .bounceClick { onRetryClick() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Retry Fetch IP",
+                            tint = PrimaryCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 } else if (showSpinner) {
-                    androidx.compose.material3.CircularProgressIndicator(
+                    Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(20.dp),
-                        color = PrimaryCyan,
-                        strokeWidth = 2.dp
-                    )
+                            .size(36.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            color = PrimaryCyan,
+                            strokeWidth = 2.dp
+                        )
+                    }
                 }
             }
         }
@@ -3824,13 +4367,14 @@ fun RoutingSelectorButton(
     modifier: Modifier = Modifier,
     currentMode: String = "Global - All Apps",
     isEnabled: Boolean,
+    rowHeight: Dp = 64.dp,
     onClick: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .height(rowHeight)
             .clip(RoundedCornerShape(16.dp))
             .background(SurfaceGlass)
             .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
@@ -3852,15 +4396,20 @@ fun RoutingSelectorButton(
                 text = "Split Tunneling",
                 color = TextSecondary,
                 fontSize = 10.sp,
-                fontFamily = SoraFamily
+                fontFamily = SoraFamily,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(if (rowHeight < 56.dp) 2.dp else 4.dp))
             Text(
                 text = currentMode,
                 color = PrimaryCyan,
                 fontSize = if (currentMode.contains("except")) 12.5.sp else 14.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
                 fontFamily = SoraFamily
             )
         }
@@ -3868,7 +4417,7 @@ fun RoutingSelectorButton(
             imageVector = androidx.compose.material.icons.Icons.AutoMirrored.Filled.AltRoute,
             contentDescription = "Split Tunneling",
             tint = PrimaryCyan,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(if (rowHeight < 56.dp) 22.dp else 24.dp)
         )
     }
 }
@@ -4271,19 +4820,6 @@ fun AppRoutingScreen(
                                     .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
                             ) {
                                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                if (showSystemApps) "Hide System Apps" else "Show System Apps",
-                                                color = Color.White,
-                                                fontFamily = SoraFamily
-                                            )
-                                        },
-                                        onClick = {
-                                            showSystemApps = !showSystemApps
-                                            showMenu = false
-                                        }
-                                    )
                                     androidx.compose.material3.DropdownMenuItem(
                                         text = { Text("Select All", color = Color.White, fontFamily = SoraFamily) },
                                         onClick = {
@@ -4693,6 +5229,15 @@ fun AppRoutingScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         ) {
+                            if (showSystemApps) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = PrimaryCyan,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
                             Text(
                                 text = "System",
                                 color = if (showSystemApps) PrimaryCyan else Color(0xFF94A3B8),
@@ -4910,19 +5455,22 @@ fun TopHeader(
     connectionState: ConnectionState,
     hasActiveProfile: Boolean,
     onLiveLogClick: () -> Unit,
-    onOpenDrawer: () -> Unit
+    onOpenDrawer: () -> Unit,
+    barHeight: Dp = 64.dp,
+    topPadding: Dp = 8.dp,
+    horizontalGap: Dp = 16.dp
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(top = topPadding),
+        horizontalArrangement = Arrangement.spacedBy(horizontalGap),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // Hamburger Menu Box
         Box(
             modifier = Modifier
-                .size(64.dp)
+                .size(barHeight)
                 .clip(RoundedCornerShape(16.dp))
                 .background(SurfaceGlass)
                 .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
@@ -4936,7 +5484,7 @@ fun TopHeader(
                 imageVector = androidx.compose.material.icons.Icons.Default.Menu,
                 contentDescription = "Menu",
                 tint = PrimaryCyan,
-                modifier = Modifier.size(32.dp)
+                modifier = Modifier.size(if (barHeight < 54.dp) 26.dp else 30.dp)
             )
         }
 
@@ -4944,7 +5492,7 @@ fun TopHeader(
         Row(
             modifier = Modifier
                 .weight(1f)
-                .height(64.dp)
+                .height(barHeight)
                 .clip(RoundedCornerShape(16.dp))
                 .background(SurfaceGlass)
                 .border(1.dp, BorderGlass, RoundedCornerShape(16.dp))
@@ -4959,7 +5507,10 @@ fun TopHeader(
                     color = PrimaryCyan,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
-                    fontFamily = SoraFamily
+                    fontFamily = SoraFamily,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -5084,6 +5635,7 @@ fun ServerListFullScreen(
     v2rayPingingProfileIds: Set<Int> = emptySet(),
     v2rayTabOrder: List<String> = emptyList(),
     v2raySelectedTab: String = V2rayTabOrderResolver.SINGLE_LINKS_TAB,
+    subscriptionHeaderMetas: Map<String, SubscriptionHeaderMeta> = emptyMap(),
     singleLinksPingProgress: PingProgress? = null,
     onStopSingleLinksPing: () -> Unit = {},
     onSelectV2rayTab: (String) -> Unit = {},
@@ -5149,20 +5701,22 @@ fun ServerListFullScreen(
         servers
     }
 
-    // Leading subscription-info block for the visible tab: only the contiguous
-    // run of info entries at the very top is consumed and merged into ONE pinned
-    // box (the first entry renders it; the rest are hidden from the list).
-    val leadingInfoProfiles = androidx.compose.runtime.remember(displayServers) {
-        val infoNames = leadingSubscriptionInfoNames(displayServers.map { it.name })
-        displayServers.take(infoNames.size).filter { isSubscriptionInfoName(it.name) }
-    }
-    val leadingInfoIds = leadingInfoProfiles.map { it.id }.toSet()
-    val firstInfoId = leadingInfoProfiles.firstOrNull()?.id
-    val visibleServers = androidx.compose.runtime.remember(displayServers, leadingInfoIds, firstInfoId) {
-        displayServers.filter { profile -> !leadingInfoIds.contains(profile.id) || profile.id == firstInfoId }
-    }
-    val mergedSubMeta = androidx.compose.runtime.remember(displayServers) {
-        parseSubscriptionMeta(displayServers.map { it.name })
+    val visibleServers = displayServers
+    val activeSubBannerMeta = androidx.compose.runtime.remember(
+        protocol,
+        selectedTab,
+        displayServers,
+        subscriptionHeaderMetas
+    ) {
+        if (protocol == "v2rayNG" && selectedTab != V2rayTabOrderResolver.SINGLE_LINKS_TAB) {
+            val subUrlKey = selectedTab.removePrefix("sub:").trim()
+            InfoRemarkClassifier.resolveSubscriptionBannerMeta(
+                headerMeta = subscriptionHeaderMetas[subUrlKey],
+                profileNames = displayServers.map { it.name }
+            )
+        } else {
+            null
+        }
     }
 
     val accentColor = PrimaryCyan
@@ -5245,12 +5799,12 @@ fun ServerListFullScreen(
                             "v2rayNG" -> {
                                 val activeTabName = if (selectedTab == "SingleLinks") "SingleLinks"
                                     else subGroups[selectedTab]?.firstOrNull()?.subName?.takeIf { it.isNotBlank() } ?: "SubLink ${subKeys.indexOf(selectedTab).coerceAtLeast(0) + 1}"
-                                val serverCount = displayServers.count { !isSubscriptionInfoName(it.name) }
+                                val serverCount = displayServers.size
                                 val s = if (serverCount == 1) "server" else "servers"
                                 "$serverCount $s in $activeTabName"
                             }
                             else -> {
-                                val serverCount = servers.count { !isSubscriptionInfoName(it.name) }
+                                val serverCount = servers.size
                                 val s = if (serverCount == 1) "server" else "servers"
                                 "$serverCount $s available"
                             }
@@ -5508,13 +6062,10 @@ fun ServerListFullScreen(
             ) {
                 // CRITICAL FIX: key = { it } prevents the visual state inversion bug
                 items(sortedTabs, key = { it }) { tabKey ->
-                    // Server count excludes consumed leading info entries — only
-                    // real selectable/connectable servers are counted.
                     val count = if (tabKey == "SingleLinks") {
-                        singleLinks.size - leadingSubscriptionInfoNames(singleLinks.map { it.name }).size
+                        singleLinks.size
                     } else {
-                        val group = subGroups[tabKey] ?: emptyList()
-                        group.size - leadingSubscriptionInfoNames(group.map { it.name }).size
+                        subGroups[tabKey]?.size ?: 0
                     }
                     val customName = if (tabKey == "SingleLinks") "SingleLinks"
                         else subGroups[tabKey]?.firstOrNull()?.subName?.takeIf { it.isNotBlank() } ?: "SubLink ${subKeys.indexOf(tabKey) + 1}"
@@ -5660,47 +6211,23 @@ fun ServerListFullScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = SoraFamily
                             )
-                            val badgeText = if (singleLinksPingProgress != null) {
-                                "${singleLinksPingProgress.safeCompleted} / ${singleLinksPingProgress.safeTotal}"
-                            } else {
-                                "Preparing..."
-                            }
-                            Text(
-                                text = badgeText,
-                                color = PrimaryCyan,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFamily = SoraFamily,
-                                modifier = Modifier
-                                    .background(PrimaryCyan.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
                         }
 
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xFFFF4D6D).copy(alpha = 0.15f))
-                                .border(1.dp, Color(0xFFFF4D6D).copy(alpha = 0.4f), RoundedCornerShape(10.dp))
-                                .bounceClick { onStopSingleLinksPing() }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = androidx.compose.material.icons.Icons.Default.Stop,
-                                contentDescription = "Stop",
-                                tint = Color(0xFFFF4D6D),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = "Stop",
-                                color = Color(0xFFFF4D6D),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = SoraFamily
-                            )
+                        val badgeText = if (singleLinksPingProgress != null) {
+                            "${singleLinksPingProgress.safeCompleted} / ${singleLinksPingProgress.safeTotal}"
+                        } else {
+                            "Preparing..."
                         }
+                        Text(
+                            text = badgeText,
+                            color = PrimaryCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = SoraFamily,
+                            modifier = Modifier
+                                .background(PrimaryCyan.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
                     }
 
                     if (singleLinksPingProgress != null && singleLinksPingProgress.safeTotal > 0) {
@@ -5710,9 +6237,12 @@ fun ServerListFullScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(3.dp)
-                                .clip(RoundedCornerShape(2.dp)),
+                                .clip(RoundedCornerShape(999.dp)),
                             color = PrimaryCyan,
-                            trackColor = Color.White.copy(alpha = 0.08f)
+                            trackColor = Color.White.copy(alpha = 0.08f),
+                            strokeCap = StrokeCap.Round,
+                            gapSize = 0.dp,
+                            drawStopIndicator = {}
                         )
                     }
                 }
@@ -5724,6 +6254,12 @@ fun ServerListFullScreen(
             contentPadding = PaddingValues(top = if (protocol == "v2rayNG") 4.dp else 14.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (activeSubBannerMeta != null) {
+                item(key = "sub_banner_$selectedTab") {
+                    SubscriptionBannerCard(meta = activeSubBannerMeta)
+                }
+            }
+
             if (visibleServers.isEmpty()) {
                 item {
                     Box(
@@ -5747,21 +6283,9 @@ fun ServerListFullScreen(
                 }
             }
 
-            // The leading info block merges into a single pinned box: render only
-            // its first entry (carrying the merged meta); the remaining info
-            // entries are hidden entirely — not selectable, connectable, pingable,
-            // or counted. Info ids are also excluded from the list below.
             items(visibleServers, key = { it.id }) { profile ->
-                val isInfoEntry = leadingInfoIds.contains(profile.id)
-                val isSelected = !isInfoEntry && profile.id == activeProfile?.id
+                val isSelected = profile.id == activeProfile?.id
                 val isSub = profile.username.startsWith("sub:")
-                // Only the first leading info entry renders the merged box; a
-                // non-leading info-looking name (a real server) is left alone.
-                val isInfoCard = isInfoEntry && profile.id == firstInfoId
-                val groupLabel = if (isInfoCard) {
-                    (subGroups[profile.username]?.firstOrNull()?.subName?.takeIf { it.isNotBlank() })
-                        ?: "Subscription"
-                } else "Subscription"
                 ServerItemCard(
                     profile = profile,
                     isSelected = isSelected,
@@ -5787,17 +6311,6 @@ fun ServerListFullScreen(
                             ServerSelectOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                         }
                     },
-                    onDelete = if (isSub) null else {
-                        {
-                            when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                                LockActionOutcome.ALLOW -> onDelete(profile)
-                                LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                    onShowDisconnectWarning("Cannot delete server while VPN is active. Please disconnect first and try again.\n\nWould you like to disconnect now?")
-                                }
-                                LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
-                            }
-                        }
-                    },
                     onEdit = if (isSub) null else {
                         {
                             when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
@@ -5812,8 +6325,6 @@ fun ServerListFullScreen(
                     onPingClick = { onTestSinglePing(profile) },
                     onShowToast = { msg -> localToast = msg },
                     onShowDisconnectWarning = onShowDisconnectWarning,
-                    subscriptionMeta = if (isInfoCard) mergedSubMeta else null,
-                    subscriptionLabel = groupLabel,
                     isExternalPinging = v2rayPingingProfileIds.contains(profile.id)
                 )
             }
@@ -5923,8 +6434,6 @@ fun LiveLogFullScreen(
     onClear: () -> Unit,
     onNavigateBack: () -> Unit
 ) {
-    // Title: Sora font; log lines: keep Monospace (user explicitly requested).
-    val titleFont = SoraFamily
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
     var copyToastMessage by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(copyToastMessage) {
@@ -5934,122 +6443,352 @@ fun LiveLogFullScreen(
         }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(SurfaceDark)
-    ) {
-        Column(
+    val displayProtocol = if (protocol == "OpenConnect") "AnyConnect" else protocol
+    val livePulseTransition = rememberInfiniteTransition(label = "live_log_stream_pulse")
+    val liveDotAlpha by livePulseTransition.animateFloat(
+        initialValue = 0.40f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "liveDotAlpha"
+    )
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        BackHandler(enabled = true) { onNavigateBack() }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .displayCutoutPadding()
-                .navigationBarsPadding()
+                .background(BackgroundDark)
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { /* Consume touches to prevent dashboard pass-through */ }
         ) {
-            Row(
+            // Ambient top radial glow matching ServerListFullScreen / SettingsFullScreenScaffold
+            Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 8.dp, start = 16.dp, end = 16.dp, bottom = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .height(260.dp)
+                    .align(Alignment.TopCenter)
             ) {
-                Icon(
-                    imageVector = androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .bounceClick { onNavigateBack() }
-                )
-                Spacer(modifier = Modifier.width(16.dp))
-                val displayProtocol = if (protocol == "OpenConnect") "AnyConnect" else protocol
-                Text(
-                    "$displayProtocol Logs",
-                    color = Color.White,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = titleFont
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                Icon(
-                    imageVector = androidx.compose.material.icons.Icons.Default.ContentCopy,
-                    contentDescription = "Copy Logs",
-                    tint = PrimaryCyan,
-                    modifier = Modifier
-                        .size(26.dp)
-                        .bounceClick {
-                            if (logs.isNotEmpty()) {
-                                clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(logs.joinToString("\n")))
-                                copyToastMessage = "Logs copied to clipboard"
-                            } else {
-                                copyToastMessage = "No logs to copy"
-                            }
-                        }
-                )
-                Spacer(modifier = Modifier.width(16.dp))
-                Icon(
-                    imageVector = androidx.compose.material.icons.Icons.Outlined.Delete,
-                    contentDescription = "Clear Logs",
-                    tint = Color(0xFFFF5252),
-                    modifier = Modifier
-                        .size(28.dp)
-                        .bounceClick { onClear() }
+                val center = Offset(size.width / 2f, 0f)
+                val radius = size.width * 0.85f
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            PrimaryCyan.copy(alpha = 0.09f),
+                            PrimaryCyan.copy(alpha = 0.03f),
+                            Color.Transparent
+                        ),
+                        center = center,
+                        radius = radius
+                    ),
+                    radius = radius,
+                    center = center
                 )
             }
 
-            val symbolRegex = remember { Regex("[\\p{Punct}]+") }
-            androidx.compose.foundation.lazy.LazyColumn(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 16.dp),
-                contentPadding = PaddingValues(bottom = 24.dp, top = 24.dp),
-                reverseLayout = true // The secret to zero-lag log rendering
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
+                    .navigationBarsPadding()
             ) {
-                items(logs.asReversed()) { log ->
-                    val annotatedLog = remember(log) {
-                        buildAnnotatedString {
-                            var lastIndex = 0
-                            symbolRegex.findAll(log).forEach { matchResult ->
-                                withStyle(SpanStyle(color = Color(0xFFE0E0E0))) {
-                                    append(log.substring(lastIndex, matchResult.range.first))
-                                }
-                                withStyle(SpanStyle(color = PrimaryCyan)) {
-                                    append(matchResult.value)
-                                }
-                                lastIndex = matchResult.range.last + 1
-                            }
-                            withStyle(SpanStyle(color = Color(0xFFE0E0E0))) {
-                                append(log.substring(lastIndex))
-                            }
-                        }
+                // Dark-Glass Top Header Bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(1.dp, Color.White.copy(alpha = 0.10f), CircleShape)
+                            .clickable { onNavigateBack() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = androidx.compose.material.icons.Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                    Text(
-                        text = annotatedLog,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(vertical = 2.dp)
-                    )
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$displayProtocol Logs",
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = SoraFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        val entryWord = if (logs.size == 1) "entry" else "entries"
+                        Text(
+                            text = "${logs.size} $entryWord • Live Redacted Stream",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.5.sp,
+                            fontFamily = SoraFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    // Copy Logs circular dark-glass button
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(PrimaryCyan.copy(alpha = 0.10f))
+                            .border(1.dp, PrimaryCyan.copy(alpha = 0.28f), CircleShape)
+                            .bounceClick {
+                                if (logs.isNotEmpty()) {
+                                    clipboardManager.setText(
+                                        androidx.compose.ui.text.AnnotatedString(logs.joinToString("\n"))
+                                    )
+                                    copyToastMessage = "Logs copied to clipboard"
+                                } else {
+                                    copyToastMessage = "No logs to copy"
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = androidx.compose.material.icons.Icons.Default.ContentCopy,
+                            contentDescription = "Copy Logs",
+                            tint = PrimaryCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    // Clear Logs circular dark-glass button
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFFF5252).copy(alpha = 0.10f))
+                            .border(1.dp, Color(0xFFFF5252).copy(alpha = 0.30f), CircleShape)
+                            .bounceClick { onClear() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = androidx.compose.material.icons.Icons.Outlined.Delete,
+                            contentDescription = "Clear Logs",
+                            tint = Color(0xFFFF6B6B),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
-                if (logs.isEmpty()) {
-                    item {
+
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = Color.White.copy(alpha = 0.07f)
+                )
+
+                // Framed Dark-Glass Terminal Container
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF070E17))
+                        .border(1.dp, PrimaryCyan.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
+                ) {
+                    // Terminal Status Strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0B1524))
+                            .padding(horizontal = 14.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .alpha(liveDotAlpha)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF34D399))
+                            )
+                            Text(
+                                text = "LIVE STREAM",
+                                color = PrimaryCyan,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                letterSpacing = 1.1.sp,
+                                maxLines = 1
+                            )
+                        }
+
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 64.dp),
-                            contentAlignment = Alignment.Center
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(PrimaryCyan.copy(alpha = 0.10f))
+                                .border(1.dp, PrimaryCyan.copy(alpha = 0.28f), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 3.dp)
                         ) {
                             Text(
-                                "No logs available.",
-                                color = TextSecondary,
-                                fontFamily = SoraFamily
+                                text = displayProtocol,
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = SoraFamily,
+                                maxLines = 1
                             )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        thickness = 1.dp,
+                        color = Color.White.copy(alpha = 0.06f)
+                    )
+
+                    if (logs.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(52.dp)
+                                        .clip(CircleShape)
+                                        .background(PrimaryCyan.copy(alpha = 0.08f))
+                                        .border(1.dp, PrimaryCyan.copy(alpha = 0.22f), CircleShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Description,
+                                        contentDescription = null,
+                                        tint = PrimaryCyan,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                                Text(
+                                    text = "No Live Logs Yet",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = SoraFamily
+                                )
+                                Text(
+                                    text = "Connect to $displayProtocol or trigger a probe to inspect redacted core events.",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                    fontFamily = SoraFamily,
+                                    textAlign = TextAlign.Center,
+                                    lineHeight = 17.sp
+                                )
+                            }
+                        }
+                    } else {
+                        androidx.compose.foundation.lazy.LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            reverseLayout = true
+                        ) {
+                            items(logs.asReversed()) { log ->
+                                val parsed = remember(log) { LiveLogStyling.parse(log) }
+                                val severityColor = remember(parsed.severity) {
+                                    when (parsed.severity) {
+                                        LogSeverity.ERROR -> Color(0xFFF87171)
+                                        LogSeverity.WARNING -> Color(0xFFFBBF24)
+                                        LogSeverity.SUCCESS -> Color(0xFF34D399)
+                                        LogSeverity.ROUTING_DNS -> Color(0xFF38BDF8)
+                                        LogSeverity.LIFECYCLE -> Color(0xFFA78BFA)
+                                        LogSeverity.INFO -> Color(0xFFE2E8F0)
+                                    }
+                                }
+                                val rowTint = remember(parsed.severity) {
+                                    when (parsed.severity) {
+                                        LogSeverity.ERROR -> Color(0xFFF87171).copy(alpha = 0.06f)
+                                        LogSeverity.WARNING -> Color(0xFFFBBF24).copy(alpha = 0.05f)
+                                        else -> Color.Transparent
+                                    }
+                                }
+                                val annotatedLog = remember(parsed, severityColor) {
+                                    buildAnnotatedString {
+                                        if (parsed.timestamp != null) {
+                                            withStyle(SpanStyle(color = Color(0xFF64748B))) {
+                                                append("[${parsed.timestamp}] ")
+                                            }
+                                        }
+                                        if (parsed.sessionTag != null) {
+                                            withStyle(SpanStyle(color = Color(0xFF818CF8))) {
+                                                append("[${parsed.sessionTag}] ")
+                                            }
+                                        }
+                                        withStyle(SpanStyle(color = severityColor)) {
+                                            append(parsed.message)
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Min)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(rowTint)
+                                        .padding(horizontal = 4.dp, vertical = 3.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.5.dp)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(severityColor.copy(alpha = 0.85f))
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = annotatedLog,
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        style = TextStyle(textDirection = TextDirection.Ltr),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            CustomGlassToast(
+                message = copyToastMessage,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
         }
-        CustomGlassToast(
-            message = copyToastMessage,
-            modifier = Modifier.align(Alignment.BottomCenter)
-        )
     }
 }

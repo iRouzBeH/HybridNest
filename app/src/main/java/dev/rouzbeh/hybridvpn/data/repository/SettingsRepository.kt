@@ -5,7 +5,9 @@ import android.content.SharedPreferences
 import dev.rouzbeh.hybridvpn.core.routing.RoutingPolicy
 import dev.rouzbeh.hybridvpn.core.utils.LogRedactor
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2raySettings
+import dev.rouzbeh.hybridvpn.feature.dashboard.SubscriptionHeaderMeta
 import dev.rouzbeh.hybridvpn.feature.dashboard.V2rayTabOrderResolver
+import org.json.JSONObject
 import java.net.IDN
 import java.net.URLDecoder
 import java.util.Locale
@@ -402,6 +404,67 @@ class SettingsRepository(private val context: Context) {
         prefs.edit().putBoolean(KEY_LEGACY_TAB_PREFS_MIGRATED, true).apply()
     }
 
+    // --- v2rayNG Subscription HTTP Metadata ---
+
+    private fun normalizeSubMetaKey(subKeyOrUrl: String): String =
+        subKeyOrUrl.trim().removePrefix("sub:").trim()
+
+    fun saveSubscriptionMeta(subUrl: String, meta: SubscriptionHeaderMeta) {
+        val key = normalizeSubMetaKey(subUrl)
+        if (key.isEmpty()) return
+        val root = try {
+            val raw = prefs.getString(KEY_SUBSCRIPTION_HEADER_META, null)
+            if (raw.isNullOrBlank()) JSONObject() else JSONObject(raw)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+        root.put(key, meta.toJson())
+        prefs.edit().putString(KEY_SUBSCRIPTION_HEADER_META, root.toString()).apply()
+    }
+
+    fun getSubscriptionMeta(subUrl: String): SubscriptionHeaderMeta? {
+        val key = normalizeSubMetaKey(subUrl)
+        if (key.isEmpty()) return null
+        return getAllSubscriptionMeta()[key]
+    }
+
+    fun getAllSubscriptionMeta(): Map<String, SubscriptionHeaderMeta> {
+        val raw = prefs.getString(KEY_SUBSCRIPTION_HEADER_META, null)
+        if (raw.isNullOrBlank()) return emptyMap()
+        return try {
+            val root = JSONObject(raw)
+            val result = LinkedHashMap<String, SubscriptionHeaderMeta>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val obj = root.optJSONObject(k) ?: continue
+                val parsed = SubscriptionHeaderMeta.fromJson(obj) ?: continue
+                if (k.isNotBlank()) {
+                    result[k] = parsed
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun removeSubscriptionMeta(subUrl: String) {
+        val key = normalizeSubMetaKey(subUrl)
+        if (key.isEmpty()) return
+        val raw = prefs.getString(KEY_SUBSCRIPTION_HEADER_META, null)
+        if (raw.isNullOrBlank()) return
+        try {
+            val root = JSONObject(raw)
+            if (root.has(key)) {
+                root.remove(key)
+                prefs.edit().putString(KEY_SUBSCRIPTION_HEADER_META, root.toString()).apply()
+            }
+        } catch (_: Exception) {
+            prefs.edit().remove(KEY_SUBSCRIPTION_HEADER_META).apply()
+        }
+    }
+
     companion object {
         /**
          * Parses a potentially multi-domain or complex input string (e.g. Google redirect URLs,
@@ -602,6 +665,7 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_V2RAY_TAB_ORDER = "v2ray_tab_order"
         private const val KEY_V2RAY_LAST_SELECTED_TAB = "v2ray_last_selected_tab"
         private const val KEY_LEGACY_TAB_PREFS_MIGRATED = "legacy_tab_prefs_migrated"
+        private const val KEY_SUBSCRIPTION_HEADER_META = "v2ray_sub_header_meta"
         private val VALID_PROTOCOLS = setOf("OpenConnect", "WireGuard", "v2rayNG")
 
         // AnyConnect

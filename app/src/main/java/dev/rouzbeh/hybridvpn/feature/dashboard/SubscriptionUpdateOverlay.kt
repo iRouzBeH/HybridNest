@@ -31,7 +31,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,12 +52,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -222,200 +226,131 @@ private fun OrbitalAnimationContainer(
 private fun UpdatingOrbitalCanvas() {
     val infiniteTransition = rememberInfiniteTransition(label = "UpdatingOrbital")
     val haloPulse by infiniteTransition.animateFloat(
-        initialValue = 0.50f,
-        targetValue = 0.95f,
+        initialValue = 0.45f,
+        targetValue = 0.90f,
         animationSpec = infiniteRepeatable(
-            animation = tween(1200, easing = FastOutSlowInEasing),
+            animation = tween(1400, easing = FastOutSlowInEasing),
             repeatMode = RepeatMode.Reverse
         ),
         label = "haloPulse"
     )
-    val outerRotation by infiniteTransition.animateFloat(
+    val cometRotation by infiniteTransition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(4200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "outerRotation"
-    )
-    val cometRotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = -360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1450, easing = LinearEasing),
+            animation = tween(1600, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "cometRotation"
     )
-    val coreBreathing by infiniteTransition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = 1.05f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1000, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "coreBreathing"
-    )
     val syncRotation by infiniteTransition.animateFloat(
         initialValue = 0f,
-        targetValue = 360f,
+        targetValue = -360f,
         animationSpec = infiniteRepeatable(
-            animation = tween(2100, easing = LinearEasing),
+            animation = tween(1400, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "syncRotation"
     )
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
-        val center = Offset(size.width / 2f, size.height / 2f)
-        val maxRadius = size.minDimension / 2f
-        val outerRadius = maxRadius * 0.88f
-        val cometRadius = maxRadius * 0.70f
-        val coreRadius = maxRadius * 0.42f * coreBreathing
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val maxRadius = size.minDimension / 2f
+            val outerRadius = maxRadius * 0.88f
+            val innerTrackRadius = maxRadius * 0.64f
 
-        // 1. Pulsing radial glow halo
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(PrimaryCyan.copy(alpha = 0.28f * haloPulse), Color.Transparent),
-                center = center,
-                radius = maxRadius
-            ),
-            radius = maxRadius,
-            center = center
-        )
-
-        // 2. Outer dashed orbital track rotating clockwise
-        rotate(degrees = outerRotation, pivot = center) {
+            // 1. Soft pulsing cyan radial halo
             drawCircle(
-                color = PrimaryCyan.copy(alpha = 0.22f),
-                radius = outerRadius,
-                center = center,
-                style = Stroke(
-                    width = 1.5.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f), 0f)
-                )
+                brush = Brush.radialGradient(
+                    colors = listOf(PrimaryCyan.copy(alpha = 0.24f * haloPulse), Color.Transparent),
+                    center = center,
+                    radius = maxRadius
+                ),
+                radius = maxRadius,
+                center = center
             )
 
-            // 3 orbiting luminous data nodes around outer track at 0, 120, 240 deg
-            val nodeAngles = floatArrayOf(0f, 120f, 240f)
-            for (angle in nodeAngles) {
-                val rad = Math.toRadians(angle.toDouble())
-                val nodeX = center.x + outerRadius * kotlin.math.cos(rad).toFloat()
-                val nodeY = center.y + outerRadius * kotlin.math.sin(rad).toFloat()
+            // 2. Clean thin outer orbital track ring
+            drawCircle(
+                color = PrimaryCyan.copy(alpha = 0.16f),
+                radius = outerRadius,
+                center = center,
+                style = Stroke(width = 1.2.dp.toPx())
+            )
+
+            // 3. Subtle inner depth ring
+            drawCircle(
+                color = Color.White.copy(alpha = 0.06f),
+                radius = innerTrackRadius,
+                center = center,
+                style = Stroke(width = 1.dp.toPx())
+            )
+
+            // 4. Smooth glowing comet sweep arc + leading orbiting node
+            rotate(degrees = cometRotation, pivot = center) {
+                val sweepBrush = Brush.sweepGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color.Transparent,
+                        0.28f to Color(0xFF7C4DFF).copy(alpha = 0.35f),
+                        0.58f to PrimaryCyan,
+                        0.60f to Color.Transparent,
+                        1.0f to Color.Transparent
+                    ),
+                    center = center
+                )
+                drawArc(
+                    brush = sweepBrush,
+                    startAngle = 0f,
+                    sweepAngle = 210f,
+                    useCenter = false,
+                    topLeft = Offset(center.x - outerRadius, center.y - outerRadius),
+                    size = Size(outerRadius * 2f, outerRadius * 2f),
+                    style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round)
+                )
+
+                val tipRad = Math.toRadians(210.0)
+                val tipX = center.x + outerRadius * kotlin.math.cos(tipRad).toFloat()
+                val tipY = center.y + outerRadius * kotlin.math.sin(tipRad).toFloat()
                 drawCircle(
-                    color = PrimaryCyan.copy(alpha = 0.35f),
+                    color = PrimaryCyan.copy(alpha = 0.42f),
                     radius = 5.dp.toPx(),
-                    center = Offset(nodeX, nodeY)
+                    center = Offset(tipX, tipY)
                 )
                 drawCircle(
                     color = Color.White,
-                    radius = 2.dp.toPx(),
-                    center = Offset(nodeX, nodeY)
+                    radius = 2.2.dp.toPx(),
+                    center = Offset(tipX, tipY)
                 )
             }
         }
 
-        // 3. Inner sweeping comet gradient arc rotating counter-clockwise
-        rotate(degrees = cometRotation, pivot = center) {
-            val sweepBrush = Brush.sweepGradient(
-                colors = listOf(
-                    Color(0xFF7C4DFF).copy(alpha = 0.05f),
-                    PrimaryCyan.copy(alpha = 0.65f),
-                    PrimaryCyan
-                ),
-                center = center
-            )
-            drawArc(
-                brush = sweepBrush,
-                startAngle = 0f,
-                sweepAngle = 220f,
-                useCenter = false,
-                topLeft = Offset(center.x - cometRadius, center.y - cometRadius),
-                size = Size(cometRadius * 2f, cometRadius * 2f),
-                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round)
-            )
-        }
-
-        // 4. Center glowing glass core circle
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(PrimaryCyan.copy(alpha = 0.30f), Color(0xFF0E1629).copy(alpha = 0.88f)),
-                center = center,
-                radius = coreRadius
-            ),
-            radius = coreRadius,
-            center = center
-        )
-        drawCircle(
-            color = PrimaryCyan.copy(alpha = 0.50f),
-            radius = coreRadius,
-            center = center,
-            style = Stroke(width = 1.dp.toPx())
-        )
-
-        // 5. Crisp vector sync mark drawn directly in Canvas
-        rotate(degrees = syncRotation, pivot = center) {
-            val syncArcRadius = coreRadius * 0.52f
-            val syncStrokeWidth = 2.dp.toPx()
-
-            // Arc 1: upper semi-arc
-            drawArc(
-                color = PrimaryCyan,
-                startAngle = 20f,
-                sweepAngle = 135f,
-                useCenter = false,
-                topLeft = Offset(center.x - syncArcRadius, center.y - syncArcRadius),
-                size = Size(syncArcRadius * 2f, syncArcRadius * 2f),
-                style = Stroke(width = syncStrokeWidth, cap = StrokeCap.Round)
-            )
-            // Arrowhead 1 at ~155°
-            val rad1 = Math.toRadians(155.0)
-            val tip1X = center.x + syncArcRadius * kotlin.math.cos(rad1).toFloat()
-            val tip1Y = center.y + syncArcRadius * kotlin.math.sin(rad1).toFloat()
-            val arrowLen = 4.dp.toPx()
-            drawLine(
-                color = PrimaryCyan,
-                start = Offset(tip1X, tip1Y),
-                end = Offset(tip1X - arrowLen * 0.7f, tip1Y - arrowLen * 0.7f),
-                strokeWidth = syncStrokeWidth,
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = PrimaryCyan,
-                start = Offset(tip1X, tip1Y),
-                end = Offset(tip1X + arrowLen * 0.7f, tip1Y - arrowLen * 0.7f),
-                strokeWidth = syncStrokeWidth,
-                cap = StrokeCap.Round
-            )
-
-            // Arc 2: lower semi-arc
-            drawArc(
-                color = PrimaryCyan,
-                startAngle = 200f,
-                sweepAngle = 135f,
-                useCenter = false,
-                topLeft = Offset(center.x - syncArcRadius, center.y - syncArcRadius),
-                size = Size(syncArcRadius * 2f, syncArcRadius * 2f),
-                style = Stroke(width = syncStrokeWidth, cap = StrokeCap.Round)
-            )
-            // Arrowhead 2 at ~335°
-            val rad2 = Math.toRadians(335.0)
-            val tip2X = center.x + syncArcRadius * kotlin.math.cos(rad2).toFloat()
-            val tip2Y = center.y + syncArcRadius * kotlin.math.sin(rad2).toFloat()
-            drawLine(
-                color = PrimaryCyan,
-                start = Offset(tip2X, tip2Y),
-                end = Offset(tip2X + arrowLen * 0.7f, tip2Y + arrowLen * 0.7f),
-                strokeWidth = syncStrokeWidth,
-                cap = StrokeCap.Round
-            )
-            drawLine(
-                color = PrimaryCyan,
-                start = Offset(tip2X, tip2Y),
-                end = Offset(tip2X - arrowLen * 0.7f, tip2Y + arrowLen * 0.7f),
-                strokeWidth = syncStrokeWidth,
-                cap = StrokeCap.Round
+        // 5. Centered dark-glass core with razor-sharp rotating Material sync vector icon
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF13223A),
+                            Color(0xFF0A1224)
+                        )
+                    )
+                )
+                .border(1.2.dp, PrimaryCyan.copy(alpha = 0.45f), CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Sync,
+                contentDescription = "Updating subscription",
+                tint = PrimaryCyan,
+                modifier = Modifier
+                    .size(28.dp)
+                    .graphicsLayer { rotationZ = syncRotation }
             )
         }
     }

@@ -41,8 +41,27 @@ object V2rayTabOrderResolver {
     fun mergeMovedOrderIntoSaved(savedOrder: List<String>, movedVisibleOrder: List<String>): List<String> {
         val visibleClean = movedVisibleOrder.filter { it.isNotBlank() }.distinct()
         val visibleSet = visibleClean.toSet()
-        val savedRemaining = savedOrder.filter { it.isNotBlank() && it !in visibleSet }.distinct()
+        val savedRemaining = savedOrder.filter { it.isNotBlank() && !visibleSet.contains(it) }.distinct()
         return visibleClean + savedRemaining
+    }
+
+    /**
+     * Snapshots the current resolved tab order (and optionally appends [addedSubKey])
+     * before a subscription add/update mutates Room rows, ensuring pre-existing
+     * tabs never jump position when their auto-increment IDs are regenerated.
+     */
+    fun snapshotOrderBeforeMutation(
+        savedOrder: List<String>,
+        currentAvailableSubKeys: List<String>,
+        addedSubKey: String? = null
+    ): List<String> {
+        val keys = if (!addedSubKey.isNullOrBlank()) {
+            (currentAvailableSubKeys + addedSubKey).distinct()
+        } else {
+            currentAvailableSubKeys
+        }
+        val visibleOrder = resolveOrderedTabs(savedOrder, keys)
+        return mergeMovedOrderIntoSaved(savedOrder, visibleOrder)
     }
 
     fun removeTabFromSavedOrder(savedOrder: List<String>, removedTabKey: String): List<String> {

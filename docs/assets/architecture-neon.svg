@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 540" width="100%" height="540" preserveAspectRatio="xMidYMid meet" role="img" aria-label="HybridNest architecture: UI and control plane, unified HybridVpnService, and three native VPN engines">
+  <title>HybridNest Architecture</title>
+  <defs>
+    <radialGradient id="ambient" cx="0.5" cy="0" r="0.75" fx="0.5" fy="0">
+      <stop offset="0" stop-color="#00D8E6" stop-opacity="0.16"/>
+      <stop offset="0.55" stop-color="#00D8E6" stop-opacity="0.03"/>
+      <stop offset="1" stop-color="#00D8E6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="coreFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0F2236"/>
+      <stop offset="1" stop-color="#0B1A2B"/>
+    </linearGradient>
+    <linearGradient id="cardFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0F1B2D"/>
+      <stop offset="1" stop-color="#0B1422"/>
+    </linearGradient>
+    <filter id="glow" filterUnits="userSpaceOnUse" x="0" y="0" width="1100" height="540">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="2.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="halo" filterUnits="userSpaceOnUse" x="0" y="0" width="1100" height="540">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="6"/>
+    </filter>
+  </defs>
+
+  <!-- ===== Frame ===== -->
+  <rect x="1" y="1" width="1098" height="538" rx="20" fill="#070D17"/>
+  <rect x="1" y="1" width="1098" height="538" rx="20" fill="url(#ambient)"/>
+  <rect x="1" y="1" width="1098" height="538" rx="20" fill="none" stroke="#00D8E6" stroke-opacity="0.30" stroke-width="1.5"/>
+
+  <!-- ===== Header ===== -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <text x="550" y="40" font-size="15" font-weight="700" letter-spacing="5" fill="#00D8E6">HYBRIDNEST ARCHITECTURE</text>
+    <text x="550" y="64" font-size="14" fill="#9FB3C8">Unified Multi-Engine Android VPN Client • dev.rouzbeh.hybridvpn</text>
+  </g>
+
+  <!-- ===== Layer 1: Presentation & Data Layer ===== -->
+  <rect x="40" y="84" width="1020" height="88" rx="14" fill="#0D1726" stroke="#00D8E6" stroke-opacity="0.28" stroke-width="1"/>
+  <text x="60" y="104" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1.5" fill="#00D8E6" fill-opacity="0.80">LAYER 1 • PRESENTATION &amp; DATA LAYER</text>
+
+  <g fill="#0B1324" stroke="#00D8E6" stroke-opacity="0.40" stroke-width="1">
+    <rect x="60" y="116" width="233" height="40" rx="20"/>
+    <rect x="309" y="116" width="233" height="40" rx="20"/>
+    <rect x="558" y="116" width="233" height="40" rx="20"/>
+    <rect x="807" y="116" width="233" height="40" rx="20"/>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#E6F1FF" text-anchor="middle">
+    <text x="176.5" y="141">Jetpack Compose MVVM</text>
+    <text x="425.5" y="141">Room DB &amp; Config Parser</text>
+    <text x="674.5" y="141">Per-App Policy Resolver</text>
+    <text x="923.5" y="141">LogRedactor &amp; Diagnostics</text>
+  </g>
+
+  <!-- ===== Connectors: Layer 1 -> Layer 2 ===== -->
+  <g filter="url(#glow)">
+    <g stroke="#00D8E6" stroke-width="2" stroke-linecap="round">
+      <path d="M176.5 175 V196"/>
+      <path d="M425.5 175 V196"/>
+      <path d="M674.5 175 V196"/>
+      <path d="M923.5 175 V196"/>
+    </g>
+    <g fill="#00E5FF">
+      <path d="M172 196 H181 L176.5 202 Z"/>
+      <path d="M421 196 H430 L425.5 202 Z"/>
+      <path d="M670 196 H679 L674.5 202 Z"/>
+      <path d="M919 196 H928 L923.5 202 Z"/>
+    </g>
+  </g>
+
+  <!-- ===== Layer 2: Unified VPN Core ===== -->
+  <rect x="40" y="204" width="1020" height="108" rx="14" fill="none" stroke="#00D8E6" stroke-opacity="0.35" stroke-width="6" filter="url(#halo)"/>
+  <rect x="40" y="204" width="1020" height="108" rx="14" fill="url(#coreFill)" stroke="#00D8E6" stroke-opacity="0.65" stroke-width="1.5"/>
+  <text x="60" y="225" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" letter-spacing="1.5" fill="#00D8E6" fill-opacity="0.85">LAYER 2 • UNIFIED VPN CORE</text>
+  <text x="550" y="256" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#F1F7FF" text-anchor="middle">HybridVpnService &amp; VpnStateManager</text>
+
+  <g fill="#00D8E6" fill-opacity="0.10" stroke="#00D8E6" stroke-opacity="0.45" stroke-width="1">
+    <rect x="82" y="272" width="204" height="24" rx="12"/>
+    <rect x="302" y="272" width="250" height="24" rx="12"/>
+    <rect x="568" y="272" width="216" height="24" rx="12"/>
+    <rect x="800" y="272" width="218" height="24" rx="12"/>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="500" fill="#BFF7FB" text-anchor="middle">
+    <text x="184" y="288.5">Single TUN Interface</text>
+    <text x="427" y="288.5">Fail-Closed Split Tunneling</text>
+    <text x="676" y="288.5">Kill-Switch &amp; Recovery</text>
+    <text x="909" y="288.5">16KB Native FD Handoff</text>
+  </g>
+
+  <!-- ===== Branch connectors: Layer 2 -> Layer 3 ===== -->
+  <g filter="url(#glow)">
+    <path d="M550 314 V328 M202 328 H898 M202 328 V344 M550 328 V344 M898 328 V344" fill="none" stroke="#00D8E6" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#00E5FF">
+      <path d="M197.5 344 H206.5 L202 350 Z"/>
+      <path d="M545.5 344 H554.5 L550 350 Z"/>
+      <path d="M893.5 344 H902.5 L898 350 Z"/>
+    </g>
+    <circle cx="550" cy="328" r="3" fill="#00E5FF"/>
+  </g>
+
+  <!-- ===== Layer 3: Three Native Engines ===== -->
+  <g fill="url(#cardFill)" stroke="#00D8E6" stroke-opacity="0.35" stroke-width="1">
+    <rect x="40" y="352" width="324" height="160" rx="14"/>
+    <rect x="388" y="352" width="324" height="160" rx="14"/>
+    <rect x="736" y="352" width="324" height="160" rx="14"/>
+  </g>
+  <!-- top accent bars -->
+  <g fill="#00D8E6">
+    <rect x="64" y="352" width="56" height="2" rx="1"/>
+    <rect x="412" y="352" width="56" height="2" rx="1"/>
+    <rect x="760" y="352" width="56" height="2" rx="1"/>
+  </g>
+  <!-- status nodes -->
+  <g fill="#00E5FF" filter="url(#glow)">
+    <circle cx="340" cy="374" r="3.5"/>
+    <circle cx="688" cy="374" r="3.5"/>
+    <circle cx="1036" cy="374" r="3.5"/>
+  </g>
+  <!-- separators -->
+  <g stroke="#00D8E6" stroke-opacity="0.16" stroke-width="1">
+    <path d="M64 446 H340"/>
+    <path d="M412 446 H688"/>
+    <path d="M760 446 H1036"/>
+  </g>
+
+  <!-- engine tags -->
+  <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" letter-spacing="2" fill="#00D8E6" fill-opacity="0.75">
+    <text x="64" y="378">ENGINE 01</text>
+    <text x="412" y="378">ENGINE 02</text>
+    <text x="760" y="378">ENGINE 03</text>
+  </g>
+  <!-- engine titles -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#F1F7FF">
+    <text x="64" y="406">Cisco AnyConnect</text>
+    <text x="412" y="406">WireGuard</text>
+    <text x="760" y="406">v2rayNG / Xray-core</text>
+  </g>
+  <!-- engine libraries -->
+  <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" fill="#5FEAF4">
+    <text x="64" y="432">libopenconnect.so + libstoken.so</text>
+    <text x="412" y="432">Xray gVisor User-Space Netstack</text>
+    <text x="760" y="432">libv2ray.aar (Gomobile Engine)</text>
+  </g>
+  <!-- engine details -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#A9BCD0">
+    <text x="64" y="468">C++ JNI Bridge • CSTP &amp; DTLS</text>
+    <text x="64" y="489">Socket protect() via VpnService</text>
+    <text x="412" y="468">Pure-Kotlin Curve25519 (X25519)</text>
+    <text x="412" y="489">.conf / .zip / QR / URI Profiles</text>
+    <text x="760" y="468">VLESS / VMess / Trojan / Reality</text>
+    <text x="760" y="489">Share Links &amp; Full Xray JSON</text>
+  </g>
+</svg>
