@@ -12,7 +12,7 @@ object V2raySettings {
     // --- Defaults ---
     const val DEFAULT_VPN_DNS = "9.9.9.9"
     const val DEFAULT_REMOTE_DNS = "tcp://1.1.1.1"
-    const val DEFAULT_DOMESTIC_DNS = "178.22.122.100"
+    const val DEFAULT_DOMESTIC_DNS = "8.8.8.8"
     const val DEFAULT_MUX_ENABLED = false
     const val DEFAULT_MUX_CONCURRENCY = 10
     const val DEFAULT_MUX_XUDP_CONCURRENCY = 13

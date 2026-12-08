@@ -2,6 +2,7 @@ package dev.rouzbeh.hybridvpn.core.vpn.v2ray
 
 import android.content.Context
 import android.util.Log
+import dev.rouzbeh.hybridvpn.data.repository.SettingsValidator
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
@@ -154,38 +155,46 @@ object V2RayManager {
         }
     }
 
-    fun measureRealPing(): Long {
+    fun measureRealPing(testUrl: String = "https://cp.cloudflare.com/generate_204"): Long {
         val proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", 10809))
-        val url = java.net.URL("https://cp.cloudflare.com/generate_204")
+        val resolvedUrl = testUrl.trim().takeIf { SettingsValidator.isValidHttpUrl(it) }
+            ?: "https://cp.cloudflare.com/generate_204"
+        val url = java.net.URL(resolvedUrl)
 
-        return try {
-            // 1. Warm-up Call: Discard result to stabilize connection/handshake
-            val warmUp = url.openConnection(proxy) as java.net.HttpURLConnection
-            warmUp.connectTimeout = 3000
-            warmUp.readTimeout = 3000
-            warmUp.requestMethod = "GET"
-            warmUp.connect()
-            warmUp.responseCode
-            warmUp.disconnect()
-
-            // 2. Real Call: Measure latency
-            val start = System.currentTimeMillis()
-            val connection = url.openConnection(proxy) as java.net.HttpURLConnection
-            connection.connectTimeout = 3000
-            connection.readTimeout = 3000
-            connection.requestMethod = "GET"
-            connection.connect()
-            
-            val code = connection.responseCode
-            if (code == 204 || code == 200) {
-                System.currentTimeMillis() - start
-            } else {
+        fun probeOnce(timeoutMs: Int): Long {
+            var connection: java.net.HttpURLConnection? = null
+            return try {
+                val start = System.currentTimeMillis()
+                connection = (url.openConnection(proxy) as java.net.HttpURLConnection).apply {
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
+                    requestMethod = "GET"
+                }
+                connection.connect()
+                val code = connection.responseCode
+                if (code == 204 || code == 200) {
+                    (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                } else {
+                    -1L
+                }
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "Real Ping failed: ${e.message}")
                 -1L
+            } finally {
+                try {
+                    connection?.disconnect()
+                } catch (_: Throwable) {}
             }
-        } catch (e: Exception) {
-            android.util.Log.e(TAG, "Real Ping failed: ${e.message}")
-            -1L
         }
+
+        // 1. Warm-up call: also serves as fallback if link is slow/congested
+        val firstRtt = probeOnce(5000)
+        if (firstRtt < 0L) return -1L
+        if (firstRtt > 1500L) return firstRtt
+
+        // 2. Warm call: measure steady-state latency when link is responsive
+        val secondRtt = probeOnce(4000)
+        return if (secondRtt >= 0L) secondRtt else firstRtt
     }
 
     /**

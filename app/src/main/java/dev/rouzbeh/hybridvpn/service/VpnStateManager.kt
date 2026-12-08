@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicLong
@@ -139,6 +140,11 @@ object VpnStateManager {
         )
     }
 
+    private val _isScreenInteractive = MutableStateFlow(true)
+    fun setScreenInteractive(interactive: Boolean) {
+        _isScreenInteractive.value = interactive
+    }
+
     private val speedGeneration = AtomicLong(0L)
 
     fun startEngine(context: Context, forceRestart: Boolean = false) {
@@ -196,12 +202,24 @@ object VpnStateManager {
                 var baselineTx = initialTx
                 var prevRx = initialRx
                 var prevTx = initialTx
+                var resumedFromPause = false
 
                 try {
                     while (currentCoroutineContext().isActive &&
                         myGen == speedGeneration.get() &&
                         _connectionState.value == ConnectionState.CONNECTED
                     ) {
+                        if (!_isScreenInteractive.value) {
+                            _isScreenInteractive.first { it }
+                            resumedFromPause = true
+                            if (!currentCoroutineContext().isActive ||
+                                myGen != speedGeneration.get() ||
+                                _connectionState.value != ConnectionState.CONNECTED
+                            ) {
+                                break
+                            }
+                        }
+
                         val (currentRx, currentTx) = runCatching { statsProvider() }
                             .getOrDefault(Pair(prevRx, prevTx))
 
@@ -213,11 +231,13 @@ object VpnStateManager {
 
                         val deltaRx = currentRx - prevRx
                         val deltaTx = currentTx - prevTx
+                        val checkSingleTickSpike = !resumedFromPause
+                        resumedFromPause = false
                         // Android counters can reset across a network/interface change or overflow.
-                        if (currentRx < baselineRx || deltaRx < 0 || deltaRx > 10_000_000_000L) {
+                        if (currentRx < baselineRx || deltaRx < 0 || (checkSingleTickSpike && deltaRx > 10_000_000_000L)) {
                             baselineRx = currentRx
                         }
-                        if (currentTx < baselineTx || deltaTx < 0 || deltaTx > 10_000_000_000L) {
+                        if (currentTx < baselineTx || deltaTx < 0 || (checkSingleTickSpike && deltaTx > 10_000_000_000L)) {
                             baselineTx = currentTx
                         }
                         prevRx = currentRx
@@ -439,11 +459,15 @@ object VpnStateManager {
             intentionalCancelInFlight = false
             if (prevState == ConnectionState.DISCONNECTING) {
                 ConnectionState.DISCONNECTING
+            } else if (prevState == ConnectionState.RECONNECTING) {
+                ConnectionState.RECONNECTING
             } else {
                 ConnectionState.CANCELLED
             }
         } else if (newState == ConnectionState.ERROR) {
             ConnectionState.FAILED
+        } else if (newState == ConnectionState.CONNECTING && prevState == ConnectionState.RECONNECTING) {
+            ConnectionState.RECONNECTING
         } else {
             newState
         }

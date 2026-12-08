@@ -252,7 +252,11 @@ class XrayConfigGeneratorTest {
         val json = root.toString()
         assertFalse("no dns-module tag", json.contains(V2raySettings.TAG_DNS))
         assertFalse("no domestic-dns tag", json.contains(V2raySettings.TAG_DOMESTIC_DNS))
-        assertFalse("no domestic resolver", json.contains(V2raySettings.DOMESTIC_DNS))
+        assertFalse(
+            "no domestic resolver object",
+            (0 until servers.length()).any { servers.optJSONObject(it) != null }
+        )
+        assertFalse("no skipFallback in ping dns", json.contains("skipFallback"))
         assertFalse("no remote resolver", json.contains(V2raySettings.REMOTE_DNS))
     }
 
@@ -626,5 +630,189 @@ class XrayConfigGeneratorTest {
             }
         """.trimIndent()
         assertTrue(XrayConfigGenerator.shouldRunTcpPreflight(JSONObject(simpleCustom), isCustomJson = true))
+    }
+
+    // ================================================== Phase 3B tuning & defaults
+
+    private fun sampleWireGuardProfile(mtu: Int = 1360): VpnProfile {
+        val samplePrivKey = "YKh/8+7bVzM+p0yT7v6E2Z1r0x5y8z9w1a2b3c4d5e8="
+        val samplePubKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzHP0JuVo5VCa2wWg4="
+        val wgUri = "wireguard://${java.net.URLEncoder.encode(samplePrivKey, "UTF-8")}@198.51.100.1:51820" +
+            "?address=10.0.0.2%2F32&publickey=${java.net.URLEncoder.encode(samplePubKey, "UTF-8")}&mtu=$mtu&keepalive=25"
+        return VpnProfile(name = "wg", protocol = "WireGuard", serverAddress = wgUri)
+    }
+
+    @Test
+    fun `default domestic DNS is 8_8_8_8 instead of Shecan`() {
+        assertEquals("8.8.8.8", V2raySettings.DEFAULT_DOMESTIC_DNS)
+        assertEquals("8.8.8.8", V2raySettings.DOMESTIC_DNS)
+    }
+
+    @Test
+    fun `session config emits policy levels 8 buffer tuning while ping config omits policy`() {
+        val sessionRoot = generate()
+        val level8 = sessionRoot.getJSONObject("policy")
+            .getJSONObject("levels")
+            .getJSONObject("8")
+        assertEquals(4, level8.getInt("handshake"))
+        assertEquals(120, level8.getInt("connIdle"))
+        assertEquals(2, level8.getInt("uplinkOnly"))
+        assertEquals(5, level8.getInt("downlinkOnly"))
+        assertEquals(128, level8.getInt("bufferSize"))
+
+        val customNoPolicy = VpnProfile(name = "Custom", protocol = "v2rayNG", serverAddress = customXrayJsonConfig())
+        val customRoot = generate(customNoPolicy)
+        assertEquals(128, customRoot.getJSONObject("policy").getJSONObject("levels").getJSONObject("8").getInt("bufferSize"))
+
+        val customWithPolicy = JSONObject(customXrayJsonConfig()).apply {
+            put("policy", JSONObject().put("levels", JSONObject().put("8", JSONObject().put("bufferSize", 256))))
+        }.toString()
+        val customPreservedRoot = generate(VpnProfile(name = "Custom2", protocol = "v2rayNG", serverAddress = customWithPolicy))
+        assertEquals(256, customPreservedRoot.getJSONObject("policy").getJSONObject("levels").getJSONObject("8").getInt("bufferSize"))
+
+        val pingRoot = pingGenerate()
+        assertFalse("ping config must not emit policy", pingRoot.has("policy"))
+    }
+
+    @Test
+    fun `session sniffing destOverride includes http tls and quic`() {
+        val inbounds = generate().getJSONArray("inbounds")
+        val tun = (0 until inbounds.length()).map { inbounds.getJSONObject(it) }.first { it.getString("tag") == "tun-in" }
+        val socks = (0 until inbounds.length()).map { inbounds.getJSONObject(it) }.first { it.getString("tag") == "socks-in" }
+        val expected = listOf("http", "tls", "quic")
+
+        val tunOverride = tun.getJSONObject("sniffing").getJSONArray("destOverride")
+        val socksOverride = socks.getJSONObject("sniffing").getJSONArray("destOverride")
+        assertEquals(expected, (0 until tunOverride.length()).map { tunOverride.getString(it) })
+        assertEquals(expected, (0 until socksOverride.length()).map { socksOverride.getString(it) })
+    }
+
+    @Test
+    fun `v2rayNG rejects UDP 443 via routing rule even when MUX is disabled while WireGuard and ping do not`() {
+        try {
+            V2raySettings.resetToDefaults()
+            V2raySettings.MUX_ENABLED = false
+            V2raySettings.MUX_XUDP_QUIC = "reject"
+
+            val v2rayRules = routingRules(generate(vlessProfile()))
+            val blockIndex = (0 until v2rayRules.length()).indexOfFirst { idx ->
+                val r = v2rayRules.getJSONObject(idx)
+                r.optString("outboundTag") == "block" &&
+                    r.optString("network") == "udp" &&
+                    r.optString("port") == "443"
+            }
+            val proxyIndex = (0 until v2rayRules.length()).indexOfFirst { idx ->
+                val r = v2rayRules.getJSONObject(idx)
+                r.optString("outboundTag") == "proxy" &&
+                    r.optJSONArray("inboundTag")?.let { arr ->
+                        (0 until arr.length()).any { arr.getString(it) == "tun-in" }
+                    } == true
+            }
+            assertTrue("v2rayNG must block UDP/443 when QUIC policy is reject even with MUX off", blockIndex >= 0)
+            assertTrue("UDP/443 block rule must precede catch-all proxy rule", blockIndex < proxyIndex)
+
+            V2raySettings.MUX_XUDP_QUIC = "allow"
+            val allowRules = routingRules(generate(vlessProfile()))
+            val hasBlockWhenAllow = (0 until allowRules.length()).any { idx ->
+                val r = allowRules.getJSONObject(idx)
+                r.optString("outboundTag") == "block" && r.optString("port") == "443"
+            }
+            assertFalse("v2rayNG must not block UDP/443 when QUIC policy is allow", hasBlockWhenAllow)
+
+            V2raySettings.MUX_XUDP_QUIC = "reject"
+            val wgRules = routingRules(generate(sampleWireGuardProfile()))
+            val hasWgBlock = (0 until wgRules.length()).any { idx ->
+                val r = wgRules.getJSONObject(idx)
+                r.optString("outboundTag") == "block" && r.optString("port") == "443"
+            }
+            assertFalse("WireGuard must NOT block UDP/443", hasWgBlock)
+
+            val pingRules = routingRules(pingGenerate(vlessProfile()))
+            val hasPingBlock = (0 until pingRules.length()).any { idx ->
+                val r = pingRules.getJSONObject(idx)
+                r.optString("outboundTag") == "block" && r.optString("port") == "443"
+            }
+            assertFalse("ping config must NOT block UDP/443", hasPingBlock)
+        } finally {
+            V2raySettings.resetToDefaults()
+        }
+    }
+
+    @Test
+    fun `tun-in MTU aligns with WireGuard profile MTU and override and clamps out-of-range values`() {
+        try {
+            V2raySettings.resetToDefaults()
+            val wg1360 = generate(sampleWireGuardProfile(mtu = 1360))
+            val tun1360 = (0 until wg1360.getJSONArray("inbounds").length())
+                .map { wg1360.getJSONArray("inbounds").getJSONObject(it) }
+                .first { it.getString("tag") == "tun-in" }
+            assertEquals(1360, tun1360.getJSONObject("settings").getInt("mtu"))
+
+            val wgTooLow = generate(sampleWireGuardProfile(mtu = 1000))
+            val tunLow = (0 until wgTooLow.getJSONArray("inbounds").length())
+                .map { wgTooLow.getJSONArray("inbounds").getJSONObject(it) }
+                .first { it.getString("tag") == "tun-in" }
+            assertEquals(1280, tunLow.getJSONObject("settings").getInt("mtu"))
+
+            V2raySettings.WG_MTU_OVERRIDE = 1420
+            val wgOverride = generate(sampleWireGuardProfile(mtu = 1360))
+            val tunOverride = (0 until wgOverride.getJSONArray("inbounds").length())
+                .map { wgOverride.getJSONArray("inbounds").getJSONObject(it) }
+                .first { it.getString("tag") == "tun-in" }
+            assertEquals(1420, tunOverride.getJSONObject("settings").getInt("mtu"))
+
+            val v2rayRoot = generate(vlessProfile())
+            val v2rayTun = (0 until v2rayRoot.getJSONArray("inbounds").length())
+                .map { v2rayRoot.getJSONArray("inbounds").getJSONObject(it) }
+                .first { it.getString("tag") == "tun-in" }
+            assertEquals(1400, v2rayTun.getJSONObject("settings").getInt("mtu"))
+        } finally {
+            V2raySettings.resetToDefaults()
+        }
+    }
+
+    @Test
+    fun `WireGuard session DNS uses WG_TUNNEL_DNS while preserving domestic-dns skipFallback`() {
+        try {
+            V2raySettings.resetToDefaults()
+            V2raySettings.WG_TUNNEL_DNS = "94.140.14.14"
+
+            val wgRoot = generate(sampleWireGuardProfile())
+            val servers = wgRoot.getJSONObject("dns").getJSONArray("servers")
+            assertEquals("94.140.14.14", servers.getString(0))
+            val domestic = servers.getJSONObject(1)
+            assertEquals(V2raySettings.TAG_DOMESTIC_DNS, domestic.getString("tag"))
+            assertEquals(V2raySettings.DOMESTIC_DNS, domestic.getString("address"))
+            assertTrue(domestic.getBoolean("skipFallback"))
+        } finally {
+            V2raySettings.resetToDefaults()
+        }
+    }
+
+    @Test
+    fun `port 53 dns-out rule precedes geoip private and RFC1918 direct rules when bypass LAN is enabled`() {
+        try {
+            V2raySettings.resetToDefaults()
+            V2raySettings.BYPASS_LAN = true
+
+            val rules = routingRules(generate())
+            val port53Idx = (0 until rules.length()).indexOfFirst { idx ->
+                rules.getJSONObject(idx).optString("port") == "53" &&
+                    rules.getJSONObject(idx).optString("outboundTag") == "dns-out"
+            }
+            val geoIpPrivateIdx = (0 until rules.length()).indexOfFirst { idx ->
+                rules.getJSONObject(idx).optJSONArray("ip")?.let { arr ->
+                    (0 until arr.length()).any { arr.getString(it) == "geoip:private" }
+                } == true
+            }
+            val rfc1918Idx = (0 until rules.length()).indexOfFirst { idx ->
+                rules.getJSONObject(idx).optJSONArray("ip")?.let { arr ->
+                    (0 until arr.length()).any { arr.getString(it) == "10.0.0.0/8" }
+                } == true
+            }
+            assertTrue(port53Idx >= 0 && geoIpPrivateIdx > port53Idx && rfc1918Idx > port53Idx)
+        } finally {
+            V2raySettings.resetToDefaults()
+        }
     }
 }

@@ -5,6 +5,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
@@ -34,14 +37,20 @@ class MainActivity : ComponentActivity() {
                     color = SurfaceDark
                 ) {
                     NavHost(navController = navController, startDestination = "splash") {
-                        composable("splash") {
+                        composable(
+                            route = "splash",
+                            exitTransition = { fadeOut(animationSpec = tween(220)) }
+                        ) {
                             SplashScreen(onTimeout = {
                                 navController.navigate("dashboard") {
                                     popUpTo("splash") { inclusive = true }
                                 }
                             })
                         }
-                        composable("dashboard") {
+                        composable(
+                            route = "dashboard",
+                            enterTransition = { fadeIn(animationSpec = tween(240)) }
+                        ) {
                             DashboardScreen()
                         }
                     }

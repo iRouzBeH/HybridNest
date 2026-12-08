@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import dev.rouzbeh.hybridvpn.data.repository.SettingsValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -75,54 +76,84 @@ object ConnectivityDiagnostics {
         sessionId: Long,
         budgetMs: Long,
         proxy: Proxy = Proxy.NO_PROXY,
+        probeUrl: String = CHECK_URL,
         onLog: (String) -> Unit,
     ): Verdict = withContext(Dispatchers.IO) {
-        val startMs = System.currentTimeMillis()
+        if (ENABLED) logNetworkDiagnostics(context, sessionId, onLog)
+        runCheckInternal(
+            sessionId = sessionId,
+            budgetMs = budgetMs,
+            proxy = proxy,
+            probeUrl = probeUrl,
+            onLog = onLog
+        )
+    }
+
+    internal fun isProxied(proxy: Proxy): Boolean =
+        proxy != Proxy.NO_PROXY && proxy.type() != Proxy.Type.DIRECT
+
+    internal suspend fun runCheckInternal(
+        sessionId: Long,
+        budgetMs: Long,
+        proxy: Proxy = Proxy.NO_PROXY,
+        probeUrl: String = CHECK_URL,
+        onLog: (String) -> Unit,
+        dnsProbe: () -> DnsResult = { probeDns() },
+        tcpProbe: () -> TcpResult = { probeRawIpTcp() },
+        httpProbe: (Proxy, String) -> Int = { p, url -> probeHttp(p, url) },
+        delayFn: suspend () -> Unit = { delayBetweenAttempts() },
+        nowMs: () -> Long = { System.currentTimeMillis() },
+    ): Verdict {
+        val startMs = nowMs()
         var lastVerdict: Verdict = Verdict.Inconclusive("no attempt made")
         var attempts = 0
+        val effectiveUrl = probeUrl.trim().takeIf { SettingsValidator.isValidHttpUrl(it) } ?: CHECK_URL
+        val proxied = isProxied(proxy)
 
-        if (ENABLED) logNetworkDiagnostics(context, sessionId, onLog)
-
-        while (attempts < MAX_ATTEMPTS && (System.currentTimeMillis() - startMs) < budgetMs) {
+        while (attempts < MAX_ATTEMPTS && (nowMs() - startMs) < budgetMs) {
             attempts++
             currentCoroutineContext().ensureActive()
 
-            // Stage 1: DNS resolution.
-            val dns = probeDns()
-            if (dns is DnsResult.Failure) {
-                lastVerdict = Verdict.DnsFailure(stage = "dns", detail = dns.detail)
-                onLog("[$sessionId] check a#$attempts DNS FAILED: ${dns.detail}")
-                delayBetweenAttempts()
-                continue
-            }
-            if (ENABLED) {
-                onLog("[$sessionId] check a#$attempts DNS ok: $CHECK_HOST -> ${(dns as DnsResult.Success).addresses.joinToString()} via ${dns.via}")
-            }
+            if (!proxied) {
+                // Stage 1: DNS resolution (direct/OpenConnect where app is inside TUN).
+                val dns = dnsProbe()
+                if (dns is DnsResult.Failure) {
+                    lastVerdict = Verdict.DnsFailure(stage = "dns", detail = dns.detail)
+                    onLog("[$sessionId] check a#$attempts DNS FAILED: ${dns.detail}")
+                    delayFn()
+                    continue
+                }
+                if (ENABLED) {
+                    onLog("[$sessionId] check a#$attempts DNS ok: $CHECK_HOST -> ${(dns as DnsResult.Success).addresses.joinToString()} via ${dns.via}")
+                }
 
-            // Stage 2: raw-IP TCP reachability (distinguishes DNS vs transport).
-            val tcp = probeRawIpTcp()
-            if (!tcp.reachable) {
-                lastVerdict = Verdict.HttpFailure(code = -1, detail = "raw TCP $RAW_IP_TCP_HOST:$RAW_IP_TCP_PORT unreachable: ${tcp.detail}")
-                onLog("[$sessionId] check a#$attempts raw-IP TCP FAILED: ${tcp.detail}")
-                delayBetweenAttempts()
-                continue
+                // Stage 2: raw-IP TCP reachability (distinguishes DNS vs transport).
+                val tcp = tcpProbe()
+                if (!tcp.reachable) {
+                    lastVerdict = Verdict.HttpFailure(code = -1, detail = "raw TCP $RAW_IP_TCP_HOST:$RAW_IP_TCP_PORT unreachable: ${tcp.detail}")
+                    onLog("[$sessionId] check a#$attempts raw-IP TCP FAILED: ${tcp.detail}")
+                    delayFn()
+                    continue
+                }
+                if (ENABLED) onLog("[$sessionId] check a#$attempts raw-IP TCP ok (${tcp.detail})")
+            } else if (ENABLED && attempts == 1) {
+                onLog("[$sessionId] check proxied mode: bypassing unproxied ISP DNS/TCP stages -> probing $effectiveUrl via proxy")
             }
-            if (ENABLED) onLog("[$sessionId] check a#$attempts raw-IP TCP ok (${tcp.detail})")
 
             // Stage 3: HTTP check.
-            val http = probeHttp(proxy)
+            val http = httpProbe(proxy, effectiveUrl)
             onLog("[$sessionId] check a#$attempts HTTP $http")
             lastVerdict = classifyResponse(http)
             if (lastVerdict is Verdict.Verified) break
-            delayBetweenAttempts()
+            delayFn()
         }
 
         val verdict = when (lastVerdict) {
-            is Verdict.Verified -> Verdict.Verified(attempts, System.currentTimeMillis() - startMs)
+            is Verdict.Verified -> Verdict.Verified(attempts, (nowMs() - startMs).coerceAtLeast(0L))
             else -> lastVerdict
         }
         onLog("[$sessionId] connectivity verdict after $attempts attempt(s): ${verdict::class.java.simpleName}")
-        verdict
+        return verdict
     }
 
     /** Maps an HTTP response code to a verdict. Visible for testing. */
@@ -141,12 +172,12 @@ object ConnectivityDiagnostics {
 
     // ------------------------------------------------------------------ stages
 
-    private sealed class DnsResult {
+    internal sealed class DnsResult {
         data class Success(val addresses: List<InetAddress>, val via: String) : DnsResult()
         data class Failure(val detail: String) : DnsResult()
     }
 
-    private data class TcpResult(val reachable: Boolean, val detail: String)
+    internal data class TcpResult(val reachable: Boolean, val detail: String)
 
     /**
      * Ordinary app-process resolution of the check host. Note: when a VPN network
@@ -177,8 +208,8 @@ object ConnectivityDiagnostics {
     /**
      * The HTTP probe. Connection resources are always closed in a finally block.
      */
-    private fun probeHttp(proxy: Proxy): Int = try {
-        val connection = (URL(CHECK_URL).openConnection(proxy) as HttpURLConnection).apply {
+    private fun probeHttp(proxy: Proxy, checkUrl: String = CHECK_URL): Int = try {
+        val connection = (URL(checkUrl).openConnection(proxy) as HttpURLConnection).apply {
             instanceFollowRedirects = false
             connectTimeout = ATTEMPT_TIMEOUT_MS
             readTimeout = ATTEMPT_TIMEOUT_MS

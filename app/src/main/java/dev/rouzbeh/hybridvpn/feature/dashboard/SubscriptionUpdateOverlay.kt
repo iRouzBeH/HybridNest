@@ -16,11 +16,14 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -81,11 +84,14 @@ import kotlinx.coroutines.launch
 @Composable
 fun SubscriptionUpdateOverlay(
     state: SubscriptionUpdateState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null
 ) {
-    // Lock Back press / gesture while update cycle & animation are executing
+    // Lock Back press / gesture while update cycle & animation are executing; allow cancel once revealed
     BackHandler(enabled = state.isLocked) {
-        /* Intentionally blocked while subscription update & animation complete */
+        if (state.canCancel && onCancel != null) {
+            onCancel()
+        }
     }
 
     AnimatedVisibility(
@@ -191,6 +197,37 @@ fun SubscriptionUpdateOverlay(
 
                         // Bottom Animated Accent Track
                         BottomAccentTrack(phase = state.phase)
+
+                        AnimatedVisibility(
+                            visible = state.canCancel && onCancel != null,
+                            enter = fadeIn(tween(220)) + expandVertically(tween(220)),
+                            exit = fadeOut(tween(160)) + shrinkVertically(tween(160))
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFFFF4D6D).copy(alpha = 0.14f))
+                                        .border(
+                                            1.dp,
+                                            Color(0xFFFF4D6D).copy(alpha = 0.45f),
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { onCancel?.invoke() }
+                                        .padding(horizontal = 22.dp, vertical = 9.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Cancel",
+                                        color = Color(0xFFFF8FA3),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = SoraFamily
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

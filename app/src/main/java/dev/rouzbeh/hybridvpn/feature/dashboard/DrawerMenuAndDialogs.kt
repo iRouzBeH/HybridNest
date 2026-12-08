@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -122,6 +123,7 @@ import dev.rouzbeh.hybridvpn.core.designsystem.TextPrimary
 import dev.rouzbeh.hybridvpn.core.designsystem.TextSecondary
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2raySettings
 import dev.rouzbeh.hybridvpn.data.repository.SettingsRepository
+import dev.rouzbeh.hybridvpn.data.repository.SettingsValidator
 import dev.rouzbeh.hybridvpn.service.ConnectionState
 import dev.rouzbeh.hybridvpn.service.DetailedState
 import dev.rouzbeh.hybridvpn.service.VpnProtocol
@@ -164,9 +166,9 @@ fun HybridNestDrawerContent(
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0)
             }
-            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.2"
+            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.3"
         } catch (_: Exception) {
-            "1.2"
+            "1.3"
         }
     }
 
@@ -194,7 +196,7 @@ fun HybridNestDrawerContent(
                 contentAlignment = Alignment.Center
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                    painter = painterResource(id = R.drawable.ic_brand_logo),
                     contentDescription = "HybridNest Logo",
                     modifier = Modifier.size(54.dp)
                 )
@@ -348,10 +350,25 @@ fun AnyConnectSettingsFullScreen(
     onShowConnectionWarning: (String) -> Unit = {}
 ) {
     val settings = viewModel.settings
+    val isLocked = ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW
     var dtlsEnabled by remember { mutableStateOf(settings.isOpenConnectDtlsEnabled()) }
     var mtu by remember { mutableStateOf(settings.getOpenConnectMtu().toString()) }
     var dpdTimeout by remember { mutableStateOf(settings.getOpenConnectDpdTimeout().toString()) }
     var fallbackDns by remember { mutableStateOf(settings.getOpenConnectFallbackDns()) }
+    var localToastMessage by remember { mutableStateOf<String?>(null) }
+
+    val mtuError = remember(mtu) {
+        val parsed = mtu.trim().toIntOrNull()
+        if (parsed == null || parsed !in 1280..1500) "Enter an MTU between 1280 and 1500" else null
+    }
+    val dpdError = remember(dpdTimeout) {
+        val parsed = dpdTimeout.trim().toIntOrNull()
+        if (parsed == null || parsed !in 30..600) "Enter a DPD timeout between 30 and 600s" else null
+    }
+    val fallbackDnsError = remember(fallbackDns) {
+        if (!SettingsValidator.isValidIpv4(fallbackDns.trim())) "Enter a valid IPv4 address (e.g. 8.8.8.8)" else null
+    }
+    val hasValidationErrors = mtuError != null || dpdError != null || fallbackDnsError != null
 
     val initialSnapshot = remember {
         AnyConnectSettingsSnapshot.create(
@@ -367,18 +384,29 @@ fun AnyConnectSettingsFullScreen(
         dpdTimeout = dpdTimeout,
         fallbackDns = fallbackDns
     )
-    val hasUnsavedChanges = currentSnapshot != initialSnapshot
+    val hasUnsavedChanges = !isLocked && currentSnapshot != initialSnapshot
     var showUnsavedDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(localToastMessage) {
+        if (localToastMessage != null) {
+            delay(2500L)
+            localToastMessage = null
+        }
+    }
 
     val attemptSave: () -> Unit = {
         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
             LockActionOutcome.ALLOW -> {
-                settings.setOpenConnectDtlsEnabled(dtlsEnabled)
-                settings.setOpenConnectMtu(mtu.toIntOrNull() ?: 1400)
-                settings.setOpenConnectDpdTimeout(dpdTimeout.toIntOrNull() ?: 300)
-                settings.setOpenConnectFallbackDns(fallbackDns.trim().ifBlank { "8.8.8.8" })
-                viewModel.notifySettingsSaved("AnyConnect Settings")
-                onDismiss()
+                if (hasValidationErrors) {
+                    localToastMessage = mtuError ?: dpdError ?: fallbackDnsError ?: "Fix invalid fields before saving"
+                } else {
+                    settings.setOpenConnectDtlsEnabled(dtlsEnabled)
+                    settings.setOpenConnectMtu(mtu.trim().toInt())
+                    settings.setOpenConnectDpdTimeout(dpdTimeout.trim().toInt())
+                    settings.setOpenConnectFallbackDns(fallbackDns.trim())
+                    viewModel.notifySettingsSaved("AnyConnect Settings")
+                    onDismiss()
+                }
             }
             LockActionOutcome.SHOW_LOCK_WARNING -> {
                 onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
@@ -388,9 +416,13 @@ fun AnyConnectSettingsFullScreen(
     }
 
     val handleExitRequest: () -> Unit = {
-        when (resolveSettingsExit(hasUnsavedChanges)) {
-            SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
-            SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+        if (isLocked) {
+            onDismiss()
+        } else {
+            when (resolveSettingsExit(hasUnsavedChanges)) {
+                SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
+                SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+            }
         }
     }
 
@@ -399,19 +431,30 @@ fun AnyConnectSettingsFullScreen(
         subtitle = "OpenConnect SSL/TLS & DTLS transport",
         iconRes = R.drawable.ic_openconnect,
         onBack = handleExitRequest,
+        toastMessage = localToastMessage,
         bottomBar = {
             SettingsActionFooter(
                 onReset = {
-                    dtlsEnabled = true
-                    mtu = "1400"
-                    dpdTimeout = "300"
-                    fallbackDns = "8.8.8.8"
+                    if (!isLocked) {
+                        dtlsEnabled = true
+                        mtu = "1400"
+                        dpdTimeout = "300"
+                        fallbackDns = SettingsRepository.DEFAULT_OC_FALLBACK_DNS
+                    }
                 },
                 onCancel = handleExitRequest,
-                onSave = attemptSave
+                onSave = attemptSave,
+                enabled = !isLocked
             )
         }
     ) {
+        if (isLocked) {
+            SettingsInfoBanner(
+                text = "Disconnect VPN to modify settings. Current settings are shown in read-only mode.",
+                accentColor = Color(0xFFF59E0B)
+            )
+        }
+
         // Section 1 — Data Channel
         SettingsSectionCard(
             title = "Data Channel",
@@ -421,7 +464,8 @@ fun AnyConnectSettingsFullScreen(
                 title = "DTLS (UDP) Tunneling",
                 description = "Use UDP data channel for lower latency; disable to force TCP/TLS (CSTP) on restricted networks.",
                 checked = dtlsEnabled,
-                onCheckedChange = { dtlsEnabled = it }
+                onCheckedChange = { dtlsEnabled = it },
+                enabled = !isLocked
             )
         }
 
@@ -442,7 +486,9 @@ fun AnyConnectSettingsFullScreen(
                     "1450" to "1450",
                     "1500" to "1500"
                 ),
-                keyboardType = KeyboardType.Number
+                keyboardType = KeyboardType.Number,
+                enabled = !isLocked,
+                errorText = mtuError
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -458,7 +504,9 @@ fun AnyConnectSettingsFullScreen(
                     "300s (Default)" to "300",
                     "600s" to "600"
                 ),
-                keyboardType = KeyboardType.Number
+                keyboardType = KeyboardType.Number,
+                enabled = !isLocked,
+                errorText = dpdError
             )
         }
 
@@ -476,7 +524,9 @@ fun AnyConnectSettingsFullScreen(
                     "Google 8.8.8.8" to "8.8.8.8",
                     "Cloudflare 1.1.1.1" to "1.1.1.1",
                     "Quad9 9.9.9.9" to "9.9.9.9"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = fallbackDnsError
             )
         }
     }
@@ -519,10 +569,31 @@ fun WireGuardSettingsFullScreen(
     onShowConnectionWarning: (String) -> Unit = {}
 ) {
     val settings = viewModel.settings
+    val isLocked = ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW
     var mtuOverride by remember { mutableStateOf(settings.getWireGuardMtuOverride().toString()) }
     var keepaliveOverride by remember { mutableStateOf(settings.getWireGuardKeepAliveOverride().toString()) }
     var tunnelDns by remember { mutableStateOf(settings.getWireGuardTunnelDns()) }
     var bootstrapResolve by remember { mutableStateOf(settings.isWireGuardBootstrapResolveEnabled()) }
+    var localToastMessage by remember { mutableStateOf<String?>(null) }
+
+    val mtuError = remember(mtuOverride) {
+        val parsed = mtuOverride.trim().toIntOrNull()
+        if (parsed == null || (parsed != 0 && parsed !in 1280..1500)) {
+            "Enter 0 (profile default) or 1280–1500"
+        } else null
+    }
+    val keepaliveError = remember(keepaliveOverride) {
+        val parsed = keepaliveOverride.trim().toIntOrNull()
+        if (parsed == null || parsed !in -1..300) {
+            "Enter -1 (profile default) or 0–300s"
+        } else null
+    }
+    val tunnelDnsError = remember(tunnelDns) {
+        if (!SettingsValidator.isValidIpv4(tunnelDns.trim())) {
+            "Enter a valid IPv4 address (e.g. 9.9.9.9)"
+        } else null
+    }
+    val hasValidationErrors = mtuError != null || keepaliveError != null || tunnelDnsError != null
 
     val initialSnapshot = remember {
         WireGuardSettingsSnapshot.create(
@@ -538,18 +609,29 @@ fun WireGuardSettingsFullScreen(
         tunnelDns = tunnelDns,
         bootstrapResolve = bootstrapResolve
     )
-    val hasUnsavedChanges = currentSnapshot != initialSnapshot
+    val hasUnsavedChanges = !isLocked && currentSnapshot != initialSnapshot
     var showUnsavedDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(localToastMessage) {
+        if (localToastMessage != null) {
+            delay(2500L)
+            localToastMessage = null
+        }
+    }
 
     val attemptSave: () -> Unit = {
         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
             LockActionOutcome.ALLOW -> {
-                settings.setWireGuardMtuOverride(mtuOverride.toIntOrNull() ?: 0)
-                settings.setWireGuardKeepAliveOverride(keepaliveOverride.toIntOrNull() ?: -1)
-                settings.setWireGuardTunnelDns(tunnelDns.trim().ifBlank { "9.9.9.9" })
-                settings.setWireGuardBootstrapResolveEnabled(bootstrapResolve)
-                viewModel.notifySettingsSaved("WireGuard Settings")
-                onDismiss()
+                if (hasValidationErrors) {
+                    localToastMessage = mtuError ?: keepaliveError ?: tunnelDnsError ?: "Fix invalid fields before saving"
+                } else {
+                    settings.setWireGuardMtuOverride(mtuOverride.trim().toInt())
+                    settings.setWireGuardKeepAliveOverride(keepaliveOverride.trim().toInt())
+                    settings.setWireGuardTunnelDns(tunnelDns.trim())
+                    settings.setWireGuardBootstrapResolveEnabled(bootstrapResolve)
+                    viewModel.notifySettingsSaved("WireGuard Settings")
+                    onDismiss()
+                }
             }
             LockActionOutcome.SHOW_LOCK_WARNING -> {
                 onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
@@ -559,9 +641,13 @@ fun WireGuardSettingsFullScreen(
     }
 
     val handleExitRequest: () -> Unit = {
-        when (resolveSettingsExit(hasUnsavedChanges)) {
-            SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
-            SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+        if (isLocked) {
+            onDismiss()
+        } else {
+            when (resolveSettingsExit(hasUnsavedChanges)) {
+                SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
+                SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+            }
         }
     }
 
@@ -570,19 +656,30 @@ fun WireGuardSettingsFullScreen(
         subtitle = "User-space gVisor outbound overrides",
         iconRes = R.drawable.ic_wireguard,
         onBack = handleExitRequest,
+        toastMessage = localToastMessage,
         bottomBar = {
             SettingsActionFooter(
                 onReset = {
-                    mtuOverride = "0"
-                    keepaliveOverride = "-1"
-                    tunnelDns = "9.9.9.9"
-                    bootstrapResolve = true
+                    if (!isLocked) {
+                        mtuOverride = "0"
+                        keepaliveOverride = "-1"
+                        tunnelDns = V2raySettings.DEFAULT_WG_TUNNEL_DNS
+                        bootstrapResolve = true
+                    }
                 },
                 onCancel = handleExitRequest,
-                onSave = attemptSave
+                onSave = attemptSave,
+                enabled = !isLocked
             )
         }
     ) {
+        if (isLocked) {
+            SettingsInfoBanner(
+                text = "Disconnect VPN to modify settings. Current settings are shown in read-only mode.",
+                accentColor = Color(0xFFF59E0B)
+            )
+        }
+
         // Technical note banner
         SettingsInfoBanner(
             text = "Overrides take precedence over config files. Use MTU 0 or Keepalive -1 to inherit profile defaults."
@@ -605,7 +702,9 @@ fun WireGuardSettingsFullScreen(
                     "1400" to "1400",
                     "1420" to "1420"
                 ),
-                keyboardType = KeyboardType.Number
+                keyboardType = KeyboardType.Number,
+                enabled = !isLocked,
+                errorText = mtuError
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -622,7 +721,9 @@ fun WireGuardSettingsFullScreen(
                     "25s" to "25",
                     "60s" to "60"
                 ),
-                keyboardType = KeyboardType.Number
+                keyboardType = KeyboardType.Ascii,
+                enabled = !isLocked,
+                errorText = keepaliveError
             )
         }
 
@@ -634,14 +735,16 @@ fun WireGuardSettingsFullScreen(
             SettingsTextFieldWithPresets(
                 value = tunnelDns,
                 onValueChange = { tunnelDns = it },
-                label = "Tunnel Advertised DNS",
-                caption = "DNS IPv4 address assigned to the tunnel interface",
+                label = "Tunnel DNS Server (IPv4)",
+                caption = "IPv4 DNS advertised to Android TUN and queried through the WireGuard tunnel",
                 presets = listOf(
                     "Quad9" to "9.9.9.9",
                     "Cloudflare" to "1.1.1.1",
                     "Google" to "8.8.8.8",
                     "AdGuard" to "94.140.14.14"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = tunnelDnsError
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -650,7 +753,8 @@ fun WireGuardSettingsFullScreen(
                 title = "Endpoint IPv4 Bootstrap Pinning",
                 description = "Resolve domain endpoints to IPv4 before tunnel start to prevent circular DNS routing deadlocks.",
                 checked = bootstrapResolve,
-                onCheckedChange = { bootstrapResolve = it }
+                onCheckedChange = { bootstrapResolve = it },
+                enabled = !isLocked
             )
         }
     }
@@ -693,6 +797,7 @@ fun V2raySettingsFullScreen(
     onShowConnectionWarning: (String) -> Unit = {}
 ) {
     val settings = viewModel.settings
+    val isLocked = ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW
     var vpnDns by remember { mutableStateOf(settings.getV2rayVpnDns()) }
     var remoteDns by remember { mutableStateOf(settings.getV2rayRemoteDns()) }
     var domesticDns by remember { mutableStateOf(settings.getV2rayDomesticDns()) }
@@ -701,6 +806,29 @@ fun V2raySettingsFullScreen(
     var muxEnabled by remember { mutableStateOf(settings.isV2rayMuxEnabled()) }
     var muxConcurrency by remember { mutableStateOf(settings.getV2rayMuxConcurrency().toString()) }
     var muxQuicPolicy by remember { mutableStateOf(settings.getV2rayMuxQuicPolicy()) }
+    var localToastMessage by remember { mutableStateOf<String?>(null) }
+
+    val vpnDnsError = remember(vpnDns) {
+        if (!SettingsValidator.isValidIpv4(vpnDns.trim())) "Enter a valid IPv4 address (e.g. 9.9.9.9)" else null
+    }
+    val remoteDnsError = remember(remoteDns) {
+        if (!SettingsValidator.isValidXrayDnsAddress(remoteDns.trim())) {
+            "Enter an IPv4, tcp://, https://, or quic:// DNS address"
+        } else null
+    }
+    val domesticDnsError = remember(domesticDns) {
+        if (!SettingsValidator.isValidXrayDnsAddress(domesticDns.trim())) {
+            "Enter an IPv4, tcp://, https://, or quic:// DNS address"
+        } else null
+    }
+    val muxConcurrencyError = remember(muxEnabled, muxConcurrency) {
+        if (!muxEnabled) null
+        else {
+            val parsed = muxConcurrency.trim().toIntOrNull()
+            if (parsed == null || parsed !in 1..64) "Enter a concurrency between 1 and 64" else null
+        }
+    }
+    val hasValidationErrors = vpnDnsError != null || remoteDnsError != null || domesticDnsError != null || muxConcurrencyError != null
 
     val initialSnapshot = remember {
         V2raySettingsSnapshot.create(
@@ -724,22 +852,33 @@ fun V2raySettingsFullScreen(
         muxConcurrency = muxConcurrency,
         muxQuicPolicy = muxQuicPolicy
     )
-    val hasUnsavedChanges = currentSnapshot != initialSnapshot
+    val hasUnsavedChanges = !isLocked && currentSnapshot != initialSnapshot
     var showUnsavedDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(localToastMessage) {
+        if (localToastMessage != null) {
+            delay(2500L)
+            localToastMessage = null
+        }
+    }
 
     val attemptSave: () -> Unit = {
         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
             LockActionOutcome.ALLOW -> {
-                settings.setV2rayVpnDns(vpnDns.trim().ifBlank { V2raySettings.DEFAULT_VPN_DNS })
-                settings.setV2rayRemoteDns(remoteDns.trim().ifBlank { V2raySettings.DEFAULT_REMOTE_DNS })
-                settings.setV2rayDomesticDns(domesticDns.trim().ifBlank { V2raySettings.DEFAULT_DOMESTIC_DNS })
-                settings.setV2raySniffingEnabled(sniffingEnabled)
-                settings.setV2rayBypassLanEnabled(bypassLan)
-                settings.setV2rayMuxEnabled(muxEnabled)
-                settings.setV2rayMuxConcurrency(muxConcurrency.toIntOrNull()?.coerceIn(1, 64) ?: 10)
-                settings.setV2rayMuxQuicPolicy(muxQuicPolicy)
-                viewModel.notifySettingsSaved("v2rayNG Settings")
-                onDismiss()
+                if (hasValidationErrors) {
+                    localToastMessage = vpnDnsError ?: remoteDnsError ?: domesticDnsError ?: muxConcurrencyError ?: "Fix invalid fields before saving"
+                } else {
+                    settings.setV2rayVpnDns(vpnDns.trim())
+                    settings.setV2rayRemoteDns(remoteDns.trim())
+                    settings.setV2rayDomesticDns(domesticDns.trim())
+                    settings.setV2raySniffingEnabled(sniffingEnabled)
+                    settings.setV2rayBypassLanEnabled(bypassLan)
+                    settings.setV2rayMuxEnabled(muxEnabled)
+                    settings.setV2rayMuxConcurrency(muxConcurrency.trim().toIntOrNull()?.coerceIn(1, 64) ?: 10)
+                    settings.setV2rayMuxQuicPolicy(muxQuicPolicy)
+                    viewModel.notifySettingsSaved("v2rayNG Settings")
+                    onDismiss()
+                }
             }
             LockActionOutcome.SHOW_LOCK_WARNING -> {
                 onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
@@ -749,9 +888,13 @@ fun V2raySettingsFullScreen(
     }
 
     val handleExitRequest: () -> Unit = {
-        when (resolveSettingsExit(hasUnsavedChanges)) {
-            SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
-            SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+        if (isLocked) {
+            onDismiss()
+        } else {
+            when (resolveSettingsExit(hasUnsavedChanges)) {
+                SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
+                SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+            }
         }
     }
 
@@ -760,23 +903,34 @@ fun V2raySettingsFullScreen(
         subtitle = "Xray-core DNS, routing & multiplexing",
         iconRes = R.drawable.ic_v2rayng,
         onBack = handleExitRequest,
+        toastMessage = localToastMessage,
         bottomBar = {
             SettingsActionFooter(
                 onReset = {
-                    vpnDns = V2raySettings.DEFAULT_VPN_DNS
-                    remoteDns = V2raySettings.DEFAULT_REMOTE_DNS
-                    domesticDns = V2raySettings.DEFAULT_DOMESTIC_DNS
-                    sniffingEnabled = true
-                    bypassLan = false
-                    muxEnabled = false
-                    muxConcurrency = "10"
-                    muxQuicPolicy = "reject"
+                    if (!isLocked) {
+                        vpnDns = V2raySettings.DEFAULT_VPN_DNS
+                        remoteDns = V2raySettings.DEFAULT_REMOTE_DNS
+                        domesticDns = V2raySettings.DEFAULT_DOMESTIC_DNS
+                        sniffingEnabled = true
+                        bypassLan = false
+                        muxEnabled = false
+                        muxConcurrency = "10"
+                        muxQuicPolicy = V2raySettings.DEFAULT_MUX_XUDP_QUIC
+                    }
                 },
                 onCancel = handleExitRequest,
-                onSave = attemptSave
+                onSave = attemptSave,
+                enabled = !isLocked
             )
         }
     ) {
+        if (isLocked) {
+            SettingsInfoBanner(
+                text = "Disconnect VPN to modify settings. Current settings are shown in read-only mode.",
+                accentColor = Color(0xFFF59E0B)
+            )
+        }
+
         // Section 1 — DNS Architecture
         SettingsSectionCard(
             title = "DNS Architecture",
@@ -791,7 +945,9 @@ fun V2raySettingsFullScreen(
                     "Quad9" to "9.9.9.9",
                     "Cloudflare" to "1.1.1.1",
                     "Google" to "8.8.8.8"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = vpnDnsError
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -805,7 +961,9 @@ fun V2raySettingsFullScreen(
                     "Cloudflare TCP" to "tcp://1.1.1.1",
                     "Google TCP" to "tcp://8.8.8.8",
                     "Quad9 TCP" to "tcp://9.9.9.9"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = remoteDnsError
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -814,25 +972,28 @@ fun V2raySettingsFullScreen(
                 value = domesticDns,
                 onValueChange = { domesticDns = it },
                 label = "Domestic / Direct DNS",
-                caption = "Direct DNS resolver for local and unproxied domains",
+                caption = "Direct DNS resolver for bypassed and local domains",
                 presets = listOf(
-                    "Shecan" to "178.22.122.100",
-                    "Cloudflare" to "1.1.1.1",
-                    "Google" to "8.8.8.8"
-                )
+                    "Google 8.8.8.8" to "8.8.8.8",
+                    "Cloudflare 1.1.1.1" to "1.1.1.1",
+                    "Quad9 9.9.9.9" to "9.9.9.9"
+                ),
+                enabled = !isLocked,
+                errorText = domesticDnsError
             )
         }
 
         // Section 2 — Routing & Traffic Inspection
         SettingsSectionCard(
             title = "Routing & Traffic Inspection",
-            subtitle = "Traffic classification & LAN bypass"
+            subtitle = "Traffic classification, QUIC policy & LAN bypass"
         ) {
             SettingsToggleRow(
-                title = "Traffic Sniffing (HTTP & TLS)",
-                description = "Inspect inbound TLS ClientHello (SNI) and HTTP Host headers to accurately route domain-based rules.",
+                title = "Traffic Sniffing (HTTP, TLS & QUIC)",
+                description = "Inspect inbound TLS SNI, HTTP Host, and QUIC headers to accurately route domain-based rules.",
                 checked = sniffingEnabled,
-                onCheckedChange = { sniffingEnabled = it }
+                onCheckedChange = { sniffingEnabled = it },
+                enabled = !isLocked
             )
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
@@ -841,8 +1002,73 @@ fun V2raySettingsFullScreen(
                 title = "Bypass LAN / Private Networks",
                 description = "Route private IP ranges (geoip:private) and local network traffic directly outside the VPN tunnel.",
                 checked = bypassLan,
-                onCheckedChange = { bypassLan = it }
+                onCheckedChange = { bypassLan = it },
+                enabled = !isLocked
             )
+
+            HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "QUIC (UDP 443) Policy",
+                    color = Color.White,
+                    fontFamily = SoraFamily,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Rejecting UDP/443 prevents QUIC-over-TCP stalls on v2rayNG (active even with MUX off) and forces browsers onto TCP/TLS.",
+                    color = Color(0xFF94A3B8),
+                    fontFamily = SoraFamily,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .alpha(if (isLocked) 0.55f else 1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val quicOptions = listOf(
+                        "Reject (Force TCP)" to "reject",
+                        "Allow" to "allow"
+                    )
+                    quicOptions.forEach { (chipLabel, chipValue) ->
+                        val isSelected = muxQuicPolicy == chipValue
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isSelected) PrimaryCyan.copy(alpha = 0.18f)
+                                    else Color.White.copy(alpha = 0.04f)
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (isSelected) PrimaryCyan else Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .clickable(enabled = !isLocked) { muxQuicPolicy = chipValue }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = chipLabel,
+                                color = if (isSelected) PrimaryCyan else Color(0xFFCBD5E1),
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                fontFamily = SoraFamily,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Section 3 — Multiplexing (MUX)
@@ -852,9 +1078,10 @@ fun V2raySettingsFullScreen(
         ) {
             SettingsToggleRow(
                 title = "Enable MUX",
-                description = "Multiplex multiple TCP connections over a single proxy channel to reduce handshake overhead.",
+                description = "Multiplex multiple TCP streams over one proxy connection. Note: MUX can worsen head-of-line latency on weak or lossy mobile networks.",
                 checked = muxEnabled,
-                onCheckedChange = { muxEnabled = it }
+                onCheckedChange = { muxEnabled = it },
+                enabled = !isLocked
             )
 
             AnimatedVisibility(
@@ -879,62 +1106,13 @@ fun V2raySettingsFullScreen(
                             "10 (Default)" to "10",
                             "16" to "16"
                         ),
-                        keyboardType = KeyboardType.Number
+                        keyboardType = KeyboardType.Number,
+                        enabled = !isLocked,
+                        errorText = muxConcurrencyError
                     )
 
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
-
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "QUIC (UDP 443) Policy",
-                            color = Color(0xFF94A3B8),
-                            fontFamily = SoraFamily,
-                            fontSize = 12.sp
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            val quicOptions = listOf(
-                                "Reject (Drop to TCP)" to "reject",
-                                "Allow" to "allow"
-                            )
-                            quicOptions.forEach { (chipLabel, chipValue) ->
-                                val isSelected = muxQuicPolicy == chipValue
-                                Box(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 34.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(
-                                            if (isSelected) PrimaryCyan.copy(alpha = 0.18f)
-                                            else Color.White.copy(alpha = 0.04f)
-                                        )
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (isSelected) PrimaryCyan else Color.White.copy(alpha = 0.08f),
-                                            shape = RoundedCornerShape(10.dp)
-                                        )
-                                        .clickable { muxQuicPolicy = chipValue }
-                                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = chipLabel,
-                                        color = if (isSelected) PrimaryCyan else Color(0xFFCBD5E1),
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontFamily = SoraFamily
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     SettingsInfoBanner(
-                        text = "MUX changes take effect on next connection. Rejecting QUIC forces HTTP/3 traffic onto TCP for better stability under multiplexed tunnels."
+                        text = "MUX changes take effect on next connection. Leave MUX disabled on congested 4G/5G or hotspot links unless specifically needed."
                     )
                 }
             }
@@ -1036,6 +1214,7 @@ fun FeaturesFullScreen(
     onShowConnectionWarning: (String) -> Unit = {}
 ) {
     val settings = viewModel.settings
+    val isLocked = ConnectionLockGuard.evaluateControlTap(connectionState) != LockActionOutcome.ALLOW
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -1051,6 +1230,18 @@ fun FeaturesFullScreen(
 
     var detectedIp by remember { mutableStateOf(detectHotspotOrLanIp()) }
     var localToastMessage by remember { mutableStateOf<String?>(null) }
+
+    val pingUrlError = remember(pingUrl) {
+        if (!SettingsValidator.isValidHttpUrl(pingUrl.trim())) {
+            "Enter a valid http:// or https:// URL"
+        } else null
+    }
+    val subUaError = remember(subUa) {
+        if (SettingsValidator.sanitizeUserAgent(subUa, "").isEmpty()) {
+            "User-Agent cannot be blank"
+        } else null
+    }
+    val hasValidationErrors = pingUrlError != null || subUaError != null
 
     val initialSnapshot = remember {
         FeaturesSettingsSnapshot.create(
@@ -1070,20 +1261,24 @@ fun FeaturesFullScreen(
         bypassedDomains = bypassedDomains,
         allowLanHotspot = allowLanHotspot
     )
-    val hasUnsavedChanges = currentSnapshot != initialSnapshot
+    val hasUnsavedChanges = !isLocked && currentSnapshot != initialSnapshot
     var showUnsavedDialog by remember { mutableStateOf(false) }
 
     val attemptSave: () -> Unit = {
         when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
             LockActionOutcome.ALLOW -> {
-                settings.setConnectivityCheckEnabled(connectivityCheck)
-                settings.setPingTestUrl(pingUrl.trim().ifBlank { "https://www.google.com/generate_204" })
-                settings.setSubUserAgent(subUa.trim().ifBlank { "v2rayNG/1.8.23" })
-                settings.setStrictLogRedactionEnabled(strictRedaction)
-                settings.setBypassedDomains(bypassedDomains)
-                settings.setAllowLanHotspotEnabled(allowLanHotspot)
-                viewModel.notifySettingsSaved("Features")
-                onDismiss()
+                if (hasValidationErrors) {
+                    localToastMessage = pingUrlError ?: subUaError ?: "Fix invalid fields before saving"
+                } else {
+                    settings.setConnectivityCheckEnabled(connectivityCheck)
+                    settings.setPingTestUrl(pingUrl.trim())
+                    settings.setSubUserAgent(SettingsValidator.sanitizeUserAgent(subUa))
+                    settings.setStrictLogRedactionEnabled(strictRedaction)
+                    settings.setBypassedDomains(bypassedDomains)
+                    settings.setAllowLanHotspotEnabled(allowLanHotspot)
+                    viewModel.notifySettingsSaved("Features")
+                    onDismiss()
+                }
             }
             LockActionOutcome.SHOW_LOCK_WARNING -> {
                 onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
@@ -1093,9 +1288,13 @@ fun FeaturesFullScreen(
     }
 
     val handleExitRequest: () -> Unit = {
-        when (resolveSettingsExit(hasUnsavedChanges)) {
-            SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
-            SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+        if (isLocked) {
+            onDismiss()
+        } else {
+            when (resolveSettingsExit(hasUnsavedChanges)) {
+                SettingsExitDecision.EXIT_IMMEDIATELY -> onDismiss()
+                SettingsExitDecision.PROMPT_UNSAVED_CHANGES -> showUnsavedDialog = true
+            }
         }
     }
 
@@ -1124,33 +1323,35 @@ fun FeaturesFullScreen(
         bottomBar = {
             SettingsActionFooter(
                 onReset = {
-                    when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                        LockActionOutcome.ALLOW -> {
-                            connectivityCheck = true
-                            pingUrl = "https://www.google.com/generate_204"
-                            subUa = "v2rayNG/1.8.23"
-                            strictRedaction = true
-                            bypassedDomains = SettingsRepository.DEFAULT_BYPASSED_DOMAINS
-                            allowLanHotspot = false
-                        }
-                        LockActionOutcome.SHOW_LOCK_WARNING -> {
-                            onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
-                        }
-                        LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
+                    if (!isLocked) {
+                        connectivityCheck = true
+                        pingUrl = SettingsRepository.DEFAULT_PING_TEST_URL
+                        subUa = SettingsRepository.DEFAULT_SUB_USER_AGENT
+                        strictRedaction = true
+                        bypassedDomains = SettingsRepository.DEFAULT_BYPASSED_DOMAINS
+                        allowLanHotspot = false
                     }
                 },
                 onCancel = handleExitRequest,
-                onSave = attemptSave
+                onSave = attemptSave,
+                enabled = !isLocked
             )
         }
     ) {
+        if (isLocked) {
+            SettingsInfoBanner(
+                text = "Disconnect VPN to modify settings. Current settings are shown in read-only mode.",
+                accentColor = Color(0xFFF59E0B)
+            )
+        }
+
         // Section 1 — Domain Bypass (Direct Sites)
         SettingsSectionCard(
             title = "Domain Bypass (Direct Sites)",
-            subtitle = "Route traffic outside the VPN tunnel (Domestic DNS)"
+            subtitle = "Applies to v2rayNG & WireGuard • Domestic DNS"
         ) {
             Text(
-                text = "Domains added here will bypass the VPN tunnel entirely. Useful for local Iranian (.ir) services, banking, or domestic intranet resources.",
+                text = "Domains added here bypass the VPN tunnel on v2rayNG & WireGuard sessions. Useful for local (.ir) services, banking, or intranet resources.",
                 color = Color(0xFF94A3B8),
                 fontSize = 12.sp,
                 fontFamily = SoraFamily,
@@ -1164,6 +1365,7 @@ fun FeaturesFullScreen(
                 OutlinedTextField(
                     value = domainInput,
                     onValueChange = { domainInput = it },
+                    enabled = !isLocked,
                     placeholder = {
                         Text(
                             text = "example.com, .ir",
@@ -1176,11 +1378,14 @@ fun FeaturesFullScreen(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PrimaryCyan,
                         unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
+                        disabledBorderColor = Color.White.copy(alpha = 0.08f),
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White,
+                        disabledTextColor = Color.White.copy(alpha = 0.65f),
                         cursorColor = PrimaryCyan,
                         focusedContainerColor = Color.White.copy(alpha = 0.02f),
-                        unfocusedContainerColor = Color.Transparent
+                        unfocusedContainerColor = Color.Transparent,
+                        disabledContainerColor = Color.White.copy(alpha = 0.01f)
                     ),
                     shape = RoundedCornerShape(12.dp),
                     textStyle = TextStyle(
@@ -1211,7 +1416,11 @@ fun FeaturesFullScreen(
                             LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = PrimaryCyan),
+                    enabled = !isLocked,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PrimaryCyan,
+                        disabledContainerColor = PrimaryCyan.copy(alpha = 0.25f)
+                    ),
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 0.dp),
                     modifier = Modifier.height(52.dp)
@@ -1229,7 +1438,9 @@ fun FeaturesFullScreen(
             // Preset Chips
             val presetDomains = listOf("+ .ir" to ".ir")
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (isLocked) 0.55f else 1f),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 presetDomains.forEach { (label, domain) ->
@@ -1247,19 +1458,11 @@ fun FeaturesFullScreen(
                                 if (isAdded) PrimaryCyan else Color.White.copy(alpha = 0.08f),
                                 RoundedCornerShape(10.dp)
                             )
-                            .clickable {
-                                when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                                    LockActionOutcome.ALLOW -> {
-                                        bypassedDomains = if (isAdded) {
-                                            bypassedDomains - domain
-                                        } else {
-                                            bypassedDomains + domain
-                                        }
-                                    }
-                                    LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                        onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
-                                    }
-                                    LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
+                            .clickable(enabled = !isLocked) {
+                                bypassedDomains = if (isAdded) {
+                                    bypassedDomains - domain
+                                } else {
+                                    bypassedDomains + domain
                                 }
                             }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -1316,16 +1519,8 @@ fun FeaturesFullScreen(
                                         .size(20.dp)
                                         .clip(CircleShape)
                                         .background(Color.White.copy(alpha = 0.08f))
-                                        .clickable {
-                                            when (ConnectionLockGuard.evaluateControlTap(connectionState)) {
-                                                LockActionOutcome.ALLOW -> {
-                                                    bypassedDomains = bypassedDomains - domain
-                                                }
-                                                LockActionOutcome.SHOW_LOCK_WARNING -> {
-                                                    onShowConnectionWarning("Cannot modify settings while VPN is connected. Please disconnect your active connection and try again.\n\nWould you like to disconnect now?")
-                                                }
-                                                LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
-                                            }
+                                        .clickable(enabled = !isLocked) {
+                                            bypassedDomains = bypassedDomains - domain
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -1346,13 +1541,14 @@ fun FeaturesFullScreen(
         // Section 2 — Hotspot & LAN VPN Sharing
         SettingsSectionCard(
             title = "Hotspot & LAN Sharing",
-            subtitle = "Bind proxy inbounds to 0.0.0.0 instead of 127.0.0.1"
+            subtitle = "v2rayNG & WireGuard • Opens an unauthenticated LAN proxy on 0.0.0.0"
         ) {
             SettingsToggleRow(
                 title = "Share VPN over Hotspot / LAN",
-                description = "Listen on all local network interfaces so other devices connected to your hotspot can route through this VPN.",
+                description = "Applies to v2rayNG & WireGuard. Exposes unauthenticated HTTP/SOCKS5 proxies on 0.0.0.0 so devices on your trusted hotspot or LAN can route through this VPN.",
                 checked = allowLanHotspot,
-                onCheckedChange = { allowLanHotspot = it }
+                onCheckedChange = { allowLanHotspot = it },
+                enabled = !isLocked
             )
 
             // Connection Guide (No Root Required) sub-card
@@ -1448,7 +1644,7 @@ fun FeaturesFullScreen(
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryCyan),
                                     shape = RoundedCornerShape(10.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                     modifier = Modifier.height(34.dp)
                                 ) {
                                     Icon(
@@ -1463,7 +1659,9 @@ fun FeaturesFullScreen(
                                         color = BackgroundDark,
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -1489,12 +1687,19 @@ fun FeaturesFullScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 6.dp)
+                                ) {
                                     Text(
                                         text = "HTTP Proxy",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 11.sp,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
@@ -1502,7 +1707,10 @@ fun FeaturesFullScreen(
                                         color = PrimaryCyan,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Box(
@@ -1541,12 +1749,19 @@ fun FeaturesFullScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 6.dp)
+                                ) {
                                     Text(
                                         text = "SOCKS5 Proxy",
                                         color = Color(0xFF94A3B8),
                                         fontSize = 11.sp,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
@@ -1554,7 +1769,10 @@ fun FeaturesFullScreen(
                                         color = PrimaryCyan,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold,
-                                        fontFamily = SoraFamily
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Box(
@@ -1610,7 +1828,8 @@ fun FeaturesFullScreen(
                 title = "Post-Connect Reachability Check",
                 description = "Run non-fatal diagnostics after tunnel connects to verify public internet reachability.",
                 checked = connectivityCheck,
-                onCheckedChange = { connectivityCheck = it }
+                onCheckedChange = { connectivityCheck = it },
+                enabled = !isLocked
             )
 
             HorizontalDivider(
@@ -1627,7 +1846,9 @@ fun FeaturesFullScreen(
                     "Google 204" to "https://www.google.com/generate_204",
                     "Cloudflare 204" to "http://cp.cloudflare.com/generate_204",
                     "Gstatic 204" to "http://www.gstatic.com/generate_204"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = pingUrlError
             )
         }
 
@@ -1645,7 +1866,9 @@ fun FeaturesFullScreen(
                     "v2rayNG/1.8.23" to "v2rayNG/1.8.23",
                     "HybridNest/1.0" to "HybridNest/1.0",
                     "Clash.Meta" to "Clash.Meta"
-                )
+                ),
+                enabled = !isLocked,
+                errorText = subUaError
             )
         }
 
@@ -1658,7 +1881,8 @@ fun FeaturesFullScreen(
                 title = "Strict Log Redaction",
                 description = "Automatically mask credentials, session cookies, and private keys in Live Logs and logcat.",
                 checked = strictRedaction,
-                onCheckedChange = { strictRedaction = it }
+                onCheckedChange = { strictRedaction = it },
+                enabled = !isLocked
             )
 
             HorizontalDivider(
@@ -1724,9 +1948,14 @@ fun FeaturesFullScreen(
                             LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.04f)),
+                    enabled = !isLocked,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.04f),
+                        disabledContainerColor = Color.White.copy(alpha = 0.02f)
+                    ),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp)
@@ -1738,12 +1967,13 @@ fun FeaturesFullScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(
+                    FitSingleLineText(
                         text = "Export",
                         color = Color.White,
-                        fontSize = 13.sp,
+                        maxFontSize = 13.sp,
+                        minFontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
-                        fontFamily = SoraFamily
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
 
@@ -1760,9 +1990,14 @@ fun FeaturesFullScreen(
                             LockActionOutcome.IGNORE_WHILE_DISCONNECTING -> Unit
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.04f)),
+                    enabled = !isLocked,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.04f),
+                        disabledContainerColor = Color.White.copy(alpha = 0.02f)
+                    ),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp)
@@ -1774,12 +2009,13 @@ fun FeaturesFullScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(
+                    FitSingleLineText(
                         text = "Restore",
                         color = Color.White,
-                        fontSize = 13.sp,
+                        maxFontSize = 13.sp,
+                        minFontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium,
-                        fontFamily = SoraFamily
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
             }
@@ -1907,14 +2143,15 @@ fun CheckForUpdateFullScreen(
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF94A3B8)),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(46.dp)
                 ) {
-                    Text(
+                    FitSingleLineText(
                         text = "Close",
-                        fontFamily = SoraFamily,
-                        fontSize = 13.sp,
+                        maxFontSize = 13.sp,
+                        minFontSize = 10.5.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -1927,6 +2164,7 @@ fun CheckForUpdateFullScreen(
                         disabledContainerColor = PrimaryCyan.copy(alpha = 0.35f)
                     ),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier
                         .weight(1f)
                         .height(46.dp)
@@ -1938,12 +2176,13 @@ fun CheckForUpdateFullScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(
+                    FitSingleLineText(
                         text = if (checkResult is UpdateCheckResult.Error) "Retry" else "Check Again",
                         color = BackgroundDark,
-                        fontSize = 13.sp,
+                        maxFontSize = 13.sp,
+                        minFontSize = 10.5.sp,
                         fontWeight = FontWeight.Bold,
-                        fontFamily = SoraFamily
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                 }
             }
@@ -2319,14 +2558,16 @@ fun CheckForUpdateFullScreen(
                             )
                             Spacer(modifier = Modifier.height(14.dp))
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Button(
                                     onClick = { checkTrigger++ },
                                     colors = ButtonDefaults.buttonColors(containerColor = amberColor),
                                     shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.heightIn(min = 38.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Refresh,
@@ -2335,12 +2576,12 @@ fun CheckForUpdateFullScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
+                                    FitSingleLineText(
                                         text = "Retry",
                                         color = BackgroundDark,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        fontFamily = SoraFamily
+                                        maxFontSize = 12.sp,
+                                        minFontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
 
@@ -2349,13 +2590,16 @@ fun CheckForUpdateFullScreen(
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
                                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF94A3B8)),
-                                    modifier = Modifier.height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .heightIn(min = 38.dp)
                                 ) {
-                                    Text(
+                                    FitSingleLineText(
                                         text = "Open GitHub Releases",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFamily = SoraFamily
+                                        maxFontSize = 12.sp,
+                                        minFontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold
                                     )
                                 }
                             }
@@ -2549,7 +2793,7 @@ fun AboutFullScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Image(
-                        painter = painterResource(id = R.drawable.ic_launcher_foreground),
+                        painter = painterResource(id = R.drawable.ic_brand_logo),
                         contentDescription = "HybridNest Logo",
                         modifier = Modifier.size(58.dp)
                     )
@@ -3025,14 +3269,15 @@ fun ActiveConnectionWarningDialog(
                                 colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
                                 border = BorderStroke(1.dp, BorderGlass),
                                 shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Cancel",
                                     color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
 
@@ -3040,14 +3285,15 @@ fun ActiveConnectionWarningDialog(
                                 onClick = onDisconnect,
                                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryCyan),
                                 shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Disconnect",
                                     color = BackgroundDark,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }
@@ -3141,14 +3387,15 @@ fun ExportWarningDialog(
                                 colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
                                 border = BorderStroke(1.dp, BorderGlass),
                                 shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Cancel",
                                     color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
 
@@ -3156,14 +3403,15 @@ fun ExportWarningDialog(
                                 onClick = onConfirmExport,
                                 colors = ButtonDefaults.buttonColors(containerColor = PrimaryCyan),
                                 shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.weight(1f).height(44.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Confirm Export",
                                     color = BackgroundDark,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }

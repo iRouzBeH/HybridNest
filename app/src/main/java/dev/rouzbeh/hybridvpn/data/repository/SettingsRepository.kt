@@ -20,6 +20,7 @@ class SettingsRepository(private val context: Context) {
         context.getSharedPreferences("hybridvpn_settings", Context.MODE_PRIVATE)
 
     init {
+        migrateLegacyShecanDnsDefaultIfNeeded()
         syncRuntimeSettings()
     }
 
@@ -94,9 +95,15 @@ class SettingsRepository(private val context: Context) {
         syncRuntimeSettings()
     }
 
-    fun getOpenConnectFallbackDns(): String = prefs.getString(KEY_OC_FALLBACK_DNS, "8.8.8.8") ?: "8.8.8.8"
+    fun getOpenConnectFallbackDns(): String {
+        val raw = prefs.getString(KEY_OC_FALLBACK_DNS, DEFAULT_OC_FALLBACK_DNS)?.trim().orEmpty()
+        return if (SettingsValidator.isValidIpv4(raw)) raw else DEFAULT_OC_FALLBACK_DNS
+    }
+
     fun setOpenConnectFallbackDns(dns: String) {
-        prefs.edit().putString(KEY_OC_FALLBACK_DNS, dns.trim()).apply()
+        val trimmed = dns.trim()
+        if (!SettingsValidator.isValidIpv4(trimmed)) return
+        prefs.edit().putString(KEY_OC_FALLBACK_DNS, trimmed).apply()
         syncRuntimeSettings()
     }
 
@@ -132,10 +139,15 @@ class SettingsRepository(private val context: Context) {
         syncRuntimeSettings()
     }
 
-    fun getWireGuardTunnelDns(): String =
-        prefs.getString(KEY_WG_TUNNEL_DNS, V2raySettings.DEFAULT_WG_TUNNEL_DNS) ?: V2raySettings.DEFAULT_WG_TUNNEL_DNS
+    fun getWireGuardTunnelDns(): String {
+        val raw = prefs.getString(KEY_WG_TUNNEL_DNS, V2raySettings.DEFAULT_WG_TUNNEL_DNS)?.trim().orEmpty()
+        return if (SettingsValidator.isValidIpv4(raw)) raw else V2raySettings.DEFAULT_WG_TUNNEL_DNS
+    }
+
     fun setWireGuardTunnelDns(dns: String) {
-        prefs.edit().putString(KEY_WG_TUNNEL_DNS, dns.trim()).apply()
+        val trimmed = dns.trim()
+        if (!SettingsValidator.isValidIpv4(trimmed)) return
+        prefs.edit().putString(KEY_WG_TUNNEL_DNS, trimmed).apply()
         syncRuntimeSettings()
     }
 
@@ -158,24 +170,39 @@ class SettingsRepository(private val context: Context) {
 
     // --- v2rayNG (Xray) Settings ---
 
-    fun getV2rayVpnDns(): String =
-        prefs.getString(KEY_V2RAY_VPN_DNS, V2raySettings.DEFAULT_VPN_DNS) ?: V2raySettings.DEFAULT_VPN_DNS
+    fun getV2rayVpnDns(): String {
+        val raw = prefs.getString(KEY_V2RAY_VPN_DNS, V2raySettings.DEFAULT_VPN_DNS)?.trim().orEmpty()
+        return if (SettingsValidator.isValidIpv4(raw)) raw else V2raySettings.DEFAULT_VPN_DNS
+    }
+
     fun setV2rayVpnDns(dns: String) {
-        prefs.edit().putString(KEY_V2RAY_VPN_DNS, dns.trim()).apply()
+        val trimmed = dns.trim()
+        if (!SettingsValidator.isValidIpv4(trimmed)) return
+        prefs.edit().putString(KEY_V2RAY_VPN_DNS, trimmed).apply()
         syncRuntimeSettings()
     }
 
-    fun getV2rayRemoteDns(): String =
-        prefs.getString(KEY_V2RAY_REMOTE_DNS, V2raySettings.DEFAULT_REMOTE_DNS) ?: V2raySettings.DEFAULT_REMOTE_DNS
+    fun getV2rayRemoteDns(): String {
+        val raw = prefs.getString(KEY_V2RAY_REMOTE_DNS, V2raySettings.DEFAULT_REMOTE_DNS)?.trim().orEmpty()
+        return if (SettingsValidator.isValidXrayDnsAddress(raw)) raw else V2raySettings.DEFAULT_REMOTE_DNS
+    }
+
     fun setV2rayRemoteDns(dns: String) {
-        prefs.edit().putString(KEY_V2RAY_REMOTE_DNS, dns.trim()).apply()
+        val trimmed = dns.trim()
+        if (!SettingsValidator.isValidXrayDnsAddress(trimmed)) return
+        prefs.edit().putString(KEY_V2RAY_REMOTE_DNS, trimmed).apply()
         syncRuntimeSettings()
     }
 
-    fun getV2rayDomesticDns(): String =
-        prefs.getString(KEY_V2RAY_DOMESTIC_DNS, V2raySettings.DEFAULT_DOMESTIC_DNS) ?: V2raySettings.DEFAULT_DOMESTIC_DNS
+    fun getV2rayDomesticDns(): String {
+        val raw = prefs.getString(KEY_V2RAY_DOMESTIC_DNS, V2raySettings.DEFAULT_DOMESTIC_DNS)?.trim().orEmpty()
+        return if (SettingsValidator.isValidXrayDnsAddress(raw)) raw else V2raySettings.DEFAULT_DOMESTIC_DNS
+    }
+
     fun setV2rayDomesticDns(dns: String) {
-        prefs.edit().putString(KEY_V2RAY_DOMESTIC_DNS, dns.trim()).apply()
+        val trimmed = dns.trim()
+        if (!SettingsValidator.isValidXrayDnsAddress(trimmed)) return
+        prefs.edit().putString(KEY_V2RAY_DOMESTIC_DNS, trimmed).apply()
         syncRuntimeSettings()
     }
 
@@ -200,10 +227,18 @@ class SettingsRepository(private val context: Context) {
         syncRuntimeSettings()
     }
 
-    fun getV2rayMuxQuicPolicy(): String =
-        prefs.getString(KEY_V2RAY_MUX_QUIC_POLICY, V2raySettings.DEFAULT_MUX_XUDP_QUIC) ?: V2raySettings.DEFAULT_MUX_XUDP_QUIC
+    fun getV2rayMuxQuicPolicy(): String {
+        val normalized = prefs.getString(KEY_V2RAY_MUX_QUIC_POLICY, V2raySettings.DEFAULT_MUX_XUDP_QUIC)
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        return if (normalized == "reject" || normalized == "allow") normalized else V2raySettings.DEFAULT_MUX_XUDP_QUIC
+    }
+
     fun setV2rayMuxQuicPolicy(policy: String) {
-        prefs.edit().putString(KEY_V2RAY_MUX_QUIC_POLICY, policy.trim()).apply()
+        val normalized = policy.trim().lowercase(Locale.ROOT)
+        if (normalized != "reject" && normalized != "allow") return
+        prefs.edit().putString(KEY_V2RAY_MUX_QUIC_POLICY, normalized).apply()
         syncRuntimeSettings()
     }
 
@@ -237,17 +272,26 @@ class SettingsRepository(private val context: Context) {
         syncRuntimeSettings()
     }
 
-    fun getPingTestUrl(): String =
-        prefs.getString(KEY_PING_TEST_URL, "https://www.google.com/generate_204") ?: "https://www.google.com/generate_204"
+    fun getPingTestUrl(): String {
+        val raw = prefs.getString(KEY_PING_TEST_URL, DEFAULT_PING_TEST_URL)?.trim().orEmpty()
+        return if (SettingsValidator.isValidHttpUrl(raw)) raw else DEFAULT_PING_TEST_URL
+    }
+
     fun setPingTestUrl(url: String) {
-        prefs.edit().putString(KEY_PING_TEST_URL, url.trim()).apply()
+        val trimmed = url.trim()
+        if (!SettingsValidator.isValidHttpUrl(trimmed)) return
+        prefs.edit().putString(KEY_PING_TEST_URL, trimmed).apply()
         syncRuntimeSettings()
     }
 
-    fun getSubUserAgent(): String =
-        prefs.getString(KEY_SUB_USER_AGENT, "v2rayNG/1.8.23") ?: "v2rayNG/1.8.23"
+    fun getSubUserAgent(): String {
+        val raw = prefs.getString(KEY_SUB_USER_AGENT, DEFAULT_SUB_USER_AGENT).orEmpty()
+        return SettingsValidator.sanitizeUserAgent(raw, DEFAULT_SUB_USER_AGENT)
+    }
+
     fun setSubUserAgent(userAgent: String) {
-        prefs.edit().putString(KEY_SUB_USER_AGENT, userAgent.trim()).apply()
+        val sanitized = SettingsValidator.sanitizeUserAgent(userAgent, DEFAULT_SUB_USER_AGENT)
+        prefs.edit().putString(KEY_SUB_USER_AGENT, sanitized).apply()
         syncRuntimeSettings()
     }
 
@@ -306,6 +350,16 @@ class SettingsRepository(private val context: Context) {
             .remove(KEY_ALLOW_LAN_HOTSPOT)
             .apply()
         syncRuntimeSettings()
+    }
+
+    private fun migrateLegacyShecanDnsDefaultIfNeeded() {
+        if (prefs.getBoolean(KEY_MIGRATED_SHECAN_DEFAULT_V13, false)) return
+        val editor = prefs.edit().putBoolean(KEY_MIGRATED_SHECAN_DEFAULT_V13, true)
+        val storedDomestic = prefs.getString(KEY_V2RAY_DOMESTIC_DNS, null)?.trim()
+        if (storedDomestic == LEGACY_SHECAN_DNS) {
+            editor.putString(KEY_V2RAY_DOMESTIC_DNS, V2raySettings.DEFAULT_DOMESTIC_DNS)
+        }
+        editor.apply()
     }
 
     // --- Runtime Sync Method ---
@@ -667,6 +721,12 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_LEGACY_TAB_PREFS_MIGRATED = "legacy_tab_prefs_migrated"
         private const val KEY_SUBSCRIPTION_HEADER_META = "v2ray_sub_header_meta"
         private val VALID_PROTOCOLS = setOf("OpenConnect", "WireGuard", "v2rayNG")
+
+        const val DEFAULT_OC_FALLBACK_DNS = "8.8.8.8"
+        const val DEFAULT_PING_TEST_URL = "https://www.google.com/generate_204"
+        const val DEFAULT_SUB_USER_AGENT = SettingsValidator.DEFAULT_SUB_USER_AGENT
+        private const val KEY_MIGRATED_SHECAN_DEFAULT_V13 = "migrated_shecan_default_v13"
+        private const val LEGACY_SHECAN_DNS = "178.22.122.100"
 
         // AnyConnect
         private const val KEY_OC_DTLS_ENABLED = "oc_dtls_enabled"

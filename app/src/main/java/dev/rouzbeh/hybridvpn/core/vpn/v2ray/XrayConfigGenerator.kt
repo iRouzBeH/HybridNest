@@ -3,6 +3,7 @@ package dev.rouzbeh.hybridvpn.core.vpn.v2ray
 import android.util.Base64
 import dev.rouzbeh.hybridvpn.core.vpn.wireguard.WireGuardConfig
 import dev.rouzbeh.hybridvpn.data.local.VpnProfile
+import dev.rouzbeh.hybridvpn.data.repository.SettingsValidator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLDecoder
@@ -12,8 +13,38 @@ object XrayConfigGenerator {
 
     const val SOCKS_PORT = 10808
     const val HTTP_PORT = 10809
+    const val DEFAULT_TUN_MTU = 1400
 
     private val UTILITY_PROTOCOLS = setOf("freedom", "blackhole", "dns", "loopback")
+
+    fun isWireGuardProfile(profile: VpnProfile): Boolean {
+        val address = profile.serverAddress.trim()
+        return WireGuardConfig.isWireGuardConfig(address) ||
+            profile.protocol.equals("wireguard", ignoreCase = true)
+    }
+
+    fun resolveEffectiveTunMtu(profile: VpnProfile): Int {
+        if (!isWireGuardProfile(profile)) return DEFAULT_TUN_MTU
+        if (V2raySettings.WG_MTU_OVERRIDE in 1280..1500) {
+            return V2raySettings.WG_MTU_OVERRIDE
+        }
+        val profileMtu = runCatching {
+            WireGuardConfig.parse(profile.serverAddress.trim()).mtu
+        }.getOrDefault(DEFAULT_TUN_MTU)
+        return profileMtu.coerceIn(1280, 1500)
+    }
+
+    private fun buildDefaultSessionPolicy(): JSONObject = JSONObject().apply {
+        put("levels", JSONObject().apply {
+            put("8", JSONObject().apply {
+                put("handshake", 4)
+                put("connIdle", 120)
+                put("uplinkOnly", 2)
+                put("downlinkOnly", 5)
+                put("bufferSize", 128)
+            })
+        })
+    }
 
     fun isCustomXrayJson(link: String): Boolean {
         val trimmed = link.trim()
@@ -39,12 +70,15 @@ object XrayConfigGenerator {
         if (isCustomXrayJson(profile.serverAddress)) {
             return generateCustomSessionConfig(profile.serverAddress)
         }
+        val isWireGuard = isWireGuardProfile(profile)
+        val effectiveTunMtu = resolveEffectiveTunMtu(profile)
         val root = JSONObject()
 
         root.put("log", JSONObject().apply { put("loglevel", "warning") })
+        root.put("policy", buildDefaultSessionPolicy())
 
         if (V2raySettings.SESSION_DNS_MODULE) {
-            putSessionDns(root)
+            putSessionDns(root, isWireGuard = isWireGuard)
         } else {
             // Pre-dns-fix behaviour: flat system DNS, used until dns-step-3.
             root.put("dns", JSONObject().apply {
@@ -54,7 +88,7 @@ object XrayConfigGenerator {
             })
         }
 
-        root.put("inbounds", buildStandardSessionInbounds())
+        root.put("inbounds", buildStandardSessionInbounds(effectiveTunMtu = effectiveTunMtu))
 
         val outbounds = JSONArray()
         outbounds.put(buildProxyOutbound(profile, forSession = true).apply { put("tag", "proxy") })
@@ -84,6 +118,12 @@ object XrayConfigGenerator {
                 if (V2raySettings.SESSION_DNS_MODULE) {
                     putSessionDnsRoutingRules(this)
                 }
+                put(JSONObject().apply {
+                    put("type", "field"); put("port", "53")
+                    put("network", "udp,tcp")
+                    put("inboundTag", JSONArray().apply { put("tun-in") })
+                    put("outboundTag", "dns-out")
+                })
                 val bypassedRules = V2raySettings.BYPASSED_DOMAINS.mapNotNull { toXrayDomainRule(it) }
                 if (bypassedRules.isNotEmpty()) {
                     put(JSONObject().apply {
@@ -100,12 +140,6 @@ object XrayConfigGenerator {
                     })
                 }
                 put(JSONObject().apply {
-                    put("type", "field"); put("port", "53")
-                    put("network", "udp,tcp")
-                    put("inboundTag", JSONArray().apply { put("tun-in") })
-                    put("outboundTag", "dns-out")
-                })
-                put(JSONObject().apply {
                     put("type", "field")
                     put("ip", JSONArray().apply {
                         put("10.0.0.0/8"); put("172.16.0.0/12")
@@ -114,6 +148,19 @@ object XrayConfigGenerator {
                     })
                     put("outboundTag", "direct")
                 })
+                if (!isWireGuard && V2raySettings.MUX_XUDP_QUIC.equals("reject", ignoreCase = true)) {
+                    put(JSONObject().apply {
+                        put("type", "field")
+                        put("inboundTag", JSONArray().apply {
+                            put("tun-in")
+                            put("socks-in")
+                            put("http-in")
+                        })
+                        put("network", "udp")
+                        put("port", "443")
+                        put("outboundTag", "block")
+                    })
+                }
                 put(org.json.JSONObject().apply {
                     put("type", "field")
                     put("inboundTag", org.json.JSONArray().apply {
@@ -129,7 +176,7 @@ object XrayConfigGenerator {
         return root.toString()
     }
 
-    private fun buildStandardSessionInbounds(): JSONArray {
+    private fun buildStandardSessionInbounds(effectiveTunMtu: Int = DEFAULT_TUN_MTU): JSONArray {
         val inbounds = JSONArray()
 
         // FIRST inbound: consumes raw IP packets from the Android tunFd
@@ -137,12 +184,12 @@ object XrayConfigGenerator {
             put("tag", "tun-in")
             put("protocol", "tun")
             put("settings", JSONObject().apply {
-                put("mtu", 1400)
+                put("mtu", effectiveTunMtu)
                 put("userLevel", 8)
             })
             put("sniffing", JSONObject().apply {
                 put("enabled", V2raySettings.SNIFFING_ENABLED)
-                put("destOverride", JSONArray().apply { put("http"); put("tls") })
+                put("destOverride", JSONArray().apply { put("http"); put("tls"); put("quic") })
                 put("routeOnly", false)
             })
         })
@@ -161,7 +208,7 @@ object XrayConfigGenerator {
             })
             put("sniffing", JSONObject().apply {
                 put("enabled", V2raySettings.SNIFFING_ENABLED)
-                put("destOverride", JSONArray().apply { put("http"); put("tls") })
+                put("destOverride", JSONArray().apply { put("http"); put("tls"); put("quic") })
                 put("routeOnly", false)
             })
         })
@@ -197,6 +244,10 @@ object XrayConfigGenerator {
             if (level.isEmpty() || level == "debug" || level == "info") {
                 logObj.put("loglevel", "warning")
             }
+        }
+
+        if (!root.has("policy") || root.optJSONObject("policy") == null) {
+            root.put("policy", buildDefaultSessionPolicy())
         }
 
         root.put("inbounds", buildStandardSessionInbounds())
@@ -329,7 +380,14 @@ object XrayConfigGenerator {
      *    "forward raw 53 to 1.1.1.1 over the direct net" approach failed.
      *  - domestic resolver for direct domains, skipFallback like v2rayNG.
      */
-    private fun putSessionDns(root: JSONObject) {
+    private fun putSessionDns(root: JSONObject, isWireGuard: Boolean = false) {
+        val remoteDns = if (isWireGuard) {
+            V2raySettings.WG_TUNNEL_DNS.trim()
+                .takeIf { SettingsValidator.isValidIpv4(it) }
+                ?: V2raySettings.DEFAULT_WG_TUNNEL_DNS
+        } else {
+            V2raySettings.REMOTE_DNS
+        }
         val domesticDomains = JSONArray().apply {
             put("geosite:private")
             V2raySettings.BYPASSED_DOMAINS.forEach { raw ->
@@ -338,7 +396,7 @@ object XrayConfigGenerator {
         }
         root.put("dns", JSONObject().apply {
             put("servers", JSONArray().apply {
-                put(V2raySettings.REMOTE_DNS)
+                put(remoteDns)
                 put(JSONObject().apply {
                     put("address", V2raySettings.DOMESTIC_DNS)
                     put("domains", domesticDomains)
@@ -818,7 +876,11 @@ object XrayConfigGenerator {
 
     private fun buildWireGuardOutbound(configText: String): JSONObject {
         val wg = WireGuardConfig.parse(configText)
-        val effectiveMtu = if (V2raySettings.WG_MTU_OVERRIDE in 1280..1500) V2raySettings.WG_MTU_OVERRIDE else wg.mtu
+        val effectiveMtu = if (V2raySettings.WG_MTU_OVERRIDE in 1280..1500) {
+            V2raySettings.WG_MTU_OVERRIDE
+        } else {
+            wg.mtu.coerceIn(1280, 1500)
+        }
         val effectiveKeepAlive = if (V2raySettings.WG_KEEPALIVE_OVERRIDE >= 0) V2raySettings.WG_KEEPALIVE_OVERRIDE else wg.keepAlive
         val settings = JSONObject().apply {
             put("secretKey", wg.secretKey)

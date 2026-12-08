@@ -31,6 +31,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -118,8 +119,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -130,6 +131,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -141,6 +143,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -172,7 +175,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -392,8 +398,6 @@ fun DashboardScreen(
     val filteredProfiles by viewModel.filteredProfiles.collectAsStateWithLifecycle()
     val activeProfile by viewModel.activeProfile.collectAsStateWithLifecycle()
     val displayedActiveProfile by viewModel.displayedActiveProfile.collectAsStateWithLifecycle()
-    val speed by viewModel.speed.collectAsStateWithLifecycle()
-    val rawSpeed by VpnStateManager.rawSpeed.collectAsStateWithLifecycle()
     val pingResult by viewModel.pingResult.collectAsStateWithLifecycle()
     val selectedProtocol by viewModel.selectedProtocol.collectAsStateWithLifecycle()
     val isConnectivityDegraded by viewModel.connectivityDegraded.collectAsStateWithLifecycle()
@@ -402,7 +406,6 @@ fun DashboardScreen(
     val isPerAppEnabled by viewModel.isPerAppEnabled.collectAsStateWithLifecycle()
     val isBypassMode by viewModel.isBypassMode.collectAsStateWithLifecycle()
     val isRoutingPending by viewModel.isRoutingPending.collectAsStateWithLifecycle()
-    val currentLogs by viewModel.currentLogs.collectAsStateWithLifecycle()
     val v2rayPingTabs by viewModel.v2rayPingTabs.collectAsStateWithLifecycle()
     val v2rayPingingProfileIds by viewModel.v2rayPingingProfileIds.collectAsStateWithLifecycle()
     val v2rayTabOrder by viewModel.v2rayTabOrder.collectAsStateWithLifecycle()
@@ -473,15 +476,16 @@ fun DashboardScreen(
                 filteredProfiles = filteredProfiles,
                 activeProfile = activeProfile,
                 displayedActiveProfile = displayedActiveProfile,
-                speed = speed,
-                rawSpeed = rawSpeed,
+                rawSpeedFlow = VpnStateManager.rawSpeed,
                 pingResult = pingResult,
                 selectedProtocol = selectedProtocol,
                 installedApps = installedApps,
                 isPerAppEnabled = isPerAppEnabled,
                 isBypassMode = isBypassMode,
                 isRoutingPending = isRoutingPending,
-                currentLogs = currentLogs,
+                logsFlow = viewModel.currentLogs,
+                onStartLogViewer = { viewModel.onLogViewerOpened(it) },
+                onStopLogViewer = { viewModel.onLogViewerClosed() },
                 onClearLogs = { viewModel.clearLogs(selectedProtocol) },
                 onProtocolSelected = { viewModel.setProtocol(it) },
                 onStartVpn = { context -> viewModel.startVpn(context) },
@@ -507,6 +511,7 @@ fun DashboardScreen(
                 onSortV2ray = { groupName -> viewModel.sortV2rayByTestResults(groupName) },
                 onDeleteInvalidV2ray = { groupName -> viewModel.deleteInvalidV2rayConfigs(groupName) },
                 onUpdateSub = { subKey -> if (!subscriptionUpdateState.isLocked) viewModel.updateSubscription(subKey) },
+                onCancelSubscriptionUpdate = { viewModel.cancelSubscriptionUpdate() },
                 subscriptionUpdateState = subscriptionUpdateState,
                 v2rayPingTabs = v2rayPingTabs,
                 v2rayPingingProfileIds = v2rayPingingProfileIds,
@@ -577,15 +582,16 @@ fun DashboardContent(
     filteredProfiles: List<VpnProfile>,
     activeProfile: VpnProfile?,
     displayedActiveProfile: VpnProfile? = activeProfile,
-    speed: Pair<String, String>,
-    rawSpeed: Pair<Long, Long>,
+    rawSpeedFlow: StateFlow<Pair<Long, Long>> = MutableStateFlow(Pair(0L, 0L)),
     pingResult: String?,
     selectedProtocol: String,
     installedApps: List<dev.rouzbeh.hybridvpn.data.model.AppInfo>,
     isPerAppEnabled: Boolean,
     isBypassMode: Boolean,
     isRoutingPending: Boolean,
-    currentLogs: List<String>,
+    logsFlow: StateFlow<List<String>> = MutableStateFlow(emptyList()),
+    onStartLogViewer: (String) -> Unit = {},
+    onStopLogViewer: () -> Unit = {},
     onClearLogs: () -> Unit,
     onProtocolSelected: (String) -> Unit,
     onStartVpn: (android.content.Context) -> Unit,
@@ -601,6 +607,7 @@ fun DashboardContent(
     onSortV2ray: (String) -> Unit,
     onDeleteInvalidV2ray: (String) -> Unit,
     onUpdateSub: (String) -> Unit,
+    onCancelSubscriptionUpdate: () -> Unit = {},
     subscriptionUpdateState: SubscriptionUpdateState = SubscriptionUpdateState(),
     v2rayPingTabs: Set<String>,
     v2rayPingingProfileIds: Set<Int> = emptySet(),
@@ -776,10 +783,12 @@ fun DashboardContent(
         exit = androidx.compose.animation.slideOutVertically(targetOffsetY = { it }) + androidx.compose.animation.fadeOut()
     ) {
         LiveLogFullScreen(
-            logs = currentLogs,
+            logsFlow = logsFlow,
             protocol = selectedProtocol,
             onClear = onClearLogs,
-            onNavigateBack = { showLiveLogScreen = false }
+            onNavigateBack = { showLiveLogScreen = false },
+            onStartLogViewer = onStartLogViewer,
+            onStopLogViewer = onStopLogViewer
         )
     }
 
@@ -920,10 +929,7 @@ fun DashboardContent(
 
                 // 3. Speed Tracker (Only ONE instance, remove duplicates)
                 SpeedTrackerRow(
-                    downloadSpeed = speed.first,
-                    uploadSpeed = speed.second,
-                    downloadRaw = rawSpeed.first,
-                    uploadRaw = rawSpeed.second,
+                    rawSpeedFlow = rawSpeedFlow,
                     connectionState = connectionState,
                     rowHeight = layoutMetrics.metricsRowHeightDp.dp,
                     horizontalGap = gridGap
@@ -993,10 +999,26 @@ fun DashboardContent(
                 )
 
                 // 6. Bottom Grid (4 boxes: Status, Ping, Uptime, Power)
-                val statusFontSize = if (layoutMetrics.bottomGridHeightDp < 138f) 15.sp else 17.sp
-                val subTileFontSize = if (layoutMetrics.bottomGridHeightDp < 138f) 14.sp else 16.sp
-                val bottomTileGap = if (layoutMetrics.isCompact) 6.dp else 8.dp
-                val powerIconSize = if (layoutMetrics.bottomGridHeightDp < 138f) 52.dp else 60.dp
+                val statusFontSize = when {
+                    layoutMetrics.bottomGridHeightDp < 126f -> 13.5.sp
+                    layoutMetrics.bottomGridHeightDp < 138f -> 15.sp
+                    else -> 17.sp
+                }
+                val subTileFontSize = when {
+                    layoutMetrics.bottomGridHeightDp < 126f -> 12.5.sp
+                    layoutMetrics.bottomGridHeightDp < 138f -> 14.sp
+                    else -> 16.sp
+                }
+                val bottomTileGap = when {
+                    layoutMetrics.bottomGridHeightDp < 126f -> 5.dp
+                    layoutMetrics.isCompact -> 6.dp
+                    else -> 8.dp
+                }
+                val powerIconSize = when {
+                    layoutMetrics.bottomGridHeightDp < 126f -> 46.dp
+                    layoutMetrics.bottomGridHeightDp < 138f -> 52.dp
+                    else -> 60.dp
+                }
 
                 val killSwitchAmber = Color(0xFFFBBF24)
                 val isConnected = connectionState == ConnectionState.CONNECTED
@@ -1004,13 +1026,6 @@ fun DashboardContent(
                     connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING
                 val isDisconnecting = ConnectionLockGuard.isDisconnectingAnimationActive(connectionState)
                 val isKillSwitchWaiting = isConnected && isWaitingForNetwork
-                val pulseAlpha by rememberInfiniteTransition(label = "btn_pulse")
-                    .animateFloat(
-                        initialValue = 0.3f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
-                        label = "pulse"
-                    )
 
                 val statusBoxBorderColor by animateColorAsState(
                     targetValue = when {
@@ -1110,12 +1125,7 @@ fun DashboardContent(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(killSwitchAmber.copy(alpha = 0.35f + 0.65f * pulseAlpha))
-                                        )
+                                        KillSwitchWaitingDot(color = killSwitchAmber)
                                         Text(
                                             text = "Waiting...",
                                             color = killSwitchAmber,
@@ -1161,11 +1171,22 @@ fun DashboardContent(
                                             fontSize = statusFontSize
                                         )
 
-                                        ConnectionState.CANCELING, ConnectionState.CANCELLED -> ShimmerText(
+                                        ConnectionState.CANCELING -> ShimmerText(
                                             "Canceling",
                                             Color.Gray.copy(alpha = 0.5f),
                                             Color.White,
                                             fontSize = statusFontSize
+                                        )
+
+                                        ConnectionState.CANCELLED -> Text(
+                                            text = "Canceling",
+                                            color = Color.White,
+                                            fontSize = statusFontSize,
+                                            fontWeight = FontWeight.Black,
+                                            fontFamily = SoraFamily,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
                                         )
 
                                         ConnectionState.ERROR, ConnectionState.FAILED -> Text(
@@ -1196,6 +1217,14 @@ fun DashboardContent(
                             }
                         }
 
+                        val pingTileState = remember(isConnected, isKillSwitchWaiting, pingResult) {
+                            PingTileStateResolver.resolve(
+                                isConnected = isConnected,
+                                isKillSwitchWaiting = isKillSwitchWaiting,
+                                pingResult = pingResult
+                            )
+                        }
+
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -1203,239 +1232,93 @@ fun DashboardContent(
                                 .clip(RoundedCornerShape(16.dp))
                                 .background(subTileBgColor)
                                 .border(1.dp, subTileBorderColor, RoundedCornerShape(16.dp))
-                                .clickable(enabled = !isKillSwitchWaiting) { onTestPing() }
+                                .clickable(enabled = isConnected && !isKillSwitchWaiting) { onTestPing() }
                                 .padding(horizontal = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            val isTesting = remember(pingResult, connectionState, isKillSwitchWaiting) {
-                                !isKillSwitchWaiting &&
-                                    (pingResult?.contains("Testing") == true || (connectionState == ConnectionState.CONNECTED && pingResult == null))
-                            }
-                            val pValue = remember(pingResult) {
-                                pingResult?.filter { it.isDigit() }?.toIntOrNull() ?: -1
-                            }
-                            val pText = remember(pValue, isKillSwitchWaiting) {
-                                if (isKillSwitchWaiting) "Ping" else if (pValue != -1) "${pValue}ms" else "Ping"
-                            }
-
-                            if (isTesting) {
-                                ShimmerText(
-                                    "Testing",
-                                    Color.Gray.copy(alpha = 0.5f),
-                                    PrimaryCyan,
-                                    subTileFontSize
-                                )
-                            } else {
-                                Text(
-                                    text = pText,
-                                    color = pingTextColor,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = subTileFontSize,
-                                    fontFamily = SoraFamily,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        val uptimeSecs by uptimeFlow.collectAsState()
-                        val frozenUptimeMs by VpnStateManager.frozenUptimeMs.collectAsStateWithLifecycle()
-                        val connectionStartTimeMs by VpnStateManager.connectionStartTimeFlow.collectAsStateWithLifecycle()
-                        var tickCounter by remember { mutableStateOf(0L) }
-                        LaunchedEffect(connectionState, frozenUptimeMs, connectionStartTimeMs) {
-                            if (frozenUptimeMs == null &&
-                                connectionState == ConnectionState.CONNECTED &&
-                                connectionStartTimeMs > 0L
-                            ) {
-                                while (true) {
-                                    val elapsedMs = (System.currentTimeMillis() - connectionStartTimeMs).coerceAtLeast(0L)
-                                    val delayMs = (1000L - (elapsedMs % 1000L)).coerceIn(50L, 1000L)
-                                    delay(delayMs)
-                                    tickCounter++
+                            when (pingTileState.status) {
+                                PingTileStatus.TESTING -> {
+                                    ShimmerText(
+                                        pingTileState.label,
+                                        Color.Gray.copy(alpha = 0.5f),
+                                        PrimaryCyan,
+                                        subTileFontSize
+                                    )
+                                }
+                                PingTileStatus.RETRY -> {
+                                    Text(
+                                        text = pingTileState.label,
+                                        color = Color(0xFFFFB74D),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = subTileFontSize,
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                PingTileStatus.IDLE, PingTileStatus.MEASURED -> {
+                                    Text(
+                                        text = pingTileState.label,
+                                        color = pingTextColor,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = subTileFontSize,
+                                        fontFamily = SoraFamily,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
-                        val showActiveUptime = connectionState == ConnectionState.CONNECTED || frozenUptimeMs != null
-                        val effectiveUptimeSecs = remember(tickCounter, connectionState, frozenUptimeMs, connectionStartTimeMs, uptimeSecs) {
-                            val frozen = frozenUptimeMs
-                            when {
-                                frozen != null -> (frozen / 1000L).coerceAtLeast(0L)
-                                connectionState == ConnectionState.CONNECTED && connectionStartTimeMs > 0L ->
-                                    ((System.currentTimeMillis() - connectionStartTimeMs) / 1000L).coerceAtLeast(0L)
-                                connectionState == ConnectionState.CONNECTED -> uptimeSecs
-                                else -> 0L
-                            }
-                        }
-                        val formattedTime = remember(effectiveUptimeSecs, showActiveUptime, uptimeActiveColor, uptimeBaseColor) {
-                            if (!showActiveUptime) {
-                                buildAnnotatedString {
-                                    withStyle(SpanStyle(color = Color.White)) { append("00:00:00") }
-                                }
-                            } else if (effectiveUptimeSecs == -1L) {
-                                buildAnnotatedString { append("Syncing") }
-                            } else {
-                                val h = effectiveUptimeSecs / 3600
-                                val m = (effectiveUptimeSecs % 3600) / 60
-                                val s = effectiveUptimeSecs % 60
 
-                                fun androidx.compose.ui.text.AnnotatedString.Builder.appendTimeUnit(
-                                    value: Long,
-                                    forceColorAll: Boolean
-                                ) {
-                                    val str = String.format(java.util.Locale.US, "%02d", value)
-                                    if (forceColorAll) {
-                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
-                                    } else if (value == 0L) {
-                                        withStyle(SpanStyle(color = uptimeBaseColor)) { append(str) }
-                                    } else if (value < 10L) {
-                                        withStyle(SpanStyle(color = uptimeBaseColor)) { append(str[0].toString()) }
-                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str[1].toString()) }
-                                    } else {
-                                        withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
-                                    }
-                                }
-
-                                buildAnnotatedString {
-                                    appendTimeUnit(h, forceColorAll = false)
-                                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
-                                    appendTimeUnit(m, forceColorAll = effectiveUptimeSecs >= 3600)
-                                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
-                                    appendTimeUnit(s, forceColorAll = effectiveUptimeSecs >= 60)
-                                }
-                            }
-                        }
-                        Box(
+                        UptimeStatusTile(
+                            uptimeFlow = uptimeFlow,
+                            connectionState = connectionState,
+                            subTileBgColor = subTileBgColor,
+                            subTileBorderColor = subTileBorderColor,
+                            uptimeActiveColor = uptimeActiveColor,
+                            uptimeBaseColor = uptimeBaseColor,
+                            subTileFontSize = subTileFontSize,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(subTileBgColor)
-                                .border(1.dp, subTileBorderColor, RoundedCornerShape(16.dp))
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (showActiveUptime && effectiveUptimeSecs == -1L) {
-                                ShimmerText(
-                                    "Syncing",
-                                    Color.Gray.copy(alpha = 0.5f),
-                                    PrimaryCyan,
-                                    subTileFontSize
-                                )
-                            } else {
-                                Text(
-                                    text = formattedTime,
-                                    fontSize = subTileFontSize,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = SoraFamily,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
+                        )
                     }
 
                     val selectionLocked by VpnStateManager.selectionLocked.collectAsStateWithLifecycle()
                     val isConnectEnabled =
                         (canConnect && !isConnecting && !isDisconnecting && !selectionLocked) || isConnected || isConnecting || isDisconnecting
 
-                    val targetBtnAccent = when {
-                        isKillSwitchWaiting -> killSwitchAmber
-                        connectionState == ConnectionState.DISCONNECTING -> Color(0xFFFF5252)
-                        connectionState == ConnectionState.CANCELING -> Color.White
-                        else -> PrimaryCyan
-                    }
-
-                    val animatedBtnBgColor by animateColorAsState(
-                        targetValue = when {
-                            isKillSwitchWaiting -> killSwitchAmber.copy(alpha = 0.16f)
-                            isConnected || isDisconnecting -> targetBtnAccent.copy(alpha = 0.15f)
-                            else -> SurfaceGlass
-                        },
-                        animationSpec = tween(durationMillis = 260),
-                        label = "btnBgColor"
-                    )
-                    val animatedBorderColor by animateColorAsState(
-                        targetValue = when {
-                            isKillSwitchWaiting -> killSwitchAmber
-                            isConnected || isDisconnecting -> targetBtnAccent
-                            else -> BorderGlass
-                        },
-                        animationSpec = tween(durationMillis = 260),
-                        label = "borderColor"
-                    )
-                    val animatedIconColor by animateColorAsState(
-                        targetValue = when {
-                            isKillSwitchWaiting -> killSwitchAmber
-                            isConnected || isDisconnecting || isConnecting -> targetBtnAccent
-                            else -> Color.White
-                        },
-                        animationSpec = tween(durationMillis = 260),
-                        label = "iconColor"
-                    )
-
-                    val effectiveBorderColor = if (isKillSwitchWaiting) {
-                        animatedBorderColor.copy(alpha = 0.45f + 0.55f * pulseAlpha)
-                    } else {
-                        animatedBorderColor
-                    }
-
-                    Box(
+                    PowerControlButton(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(24.dp))
-                            .background(animatedBtnBgColor)
-                            .border(
-                                width = if (isKillSwitchWaiting) 1.5.dp else 1.dp,
-                                color = effectiveBorderColor,
-                                shape = RoundedCornerShape(24.dp)
-                            )
-                            .clickable(enabled = isConnectEnabled) {
-                                if (isDisconnecting) {
-                                    return@clickable
-                                }
-                                if (isConnected) {
-                                    onStopVpn(context)
-                                } else if (isConnecting) {
-                                    onCancelVpn(context)
-                                } else {
-                                    if (!canConnect) return@clickable
-                                    val intent = VpnService.prepare(context)
-                                    if (intent != null) vpnPermissionLauncher.launch(intent) else onStartVpn(
-                                        context
-                                    )
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (isKillSwitchWaiting) {
-                            Box(
-                                modifier = Modifier
-                                    .matchParentSize()
-                                    .background(
-                                        Brush.radialGradient(
-                                            colors = listOf(
-                                                killSwitchAmber.copy(alpha = 0.16f + 0.14f * pulseAlpha),
-                                                Color.Transparent
-                                            )
-                                        )
-                                    )
-                            )
+                            .fillMaxHeight(),
+                        connectionState = connectionState,
+                        isConnected = isConnected,
+                        isConnecting = isConnecting,
+                        isDisconnecting = isDisconnecting,
+                        isKillSwitchWaiting = isKillSwitchWaiting,
+                        isConnectEnabled = isConnectEnabled,
+                        powerIconSize = powerIconSize,
+                        killSwitchAmber = killSwitchAmber,
+                        onClick = {
+                            if (isDisconnecting) {
+                                return@PowerControlButton
+                            }
+                            if (isConnected) {
+                                onStopVpn(context)
+                            } else if (isConnecting) {
+                                onCancelVpn(context)
+                            } else {
+                                if (!canConnect) return@PowerControlButton
+                                val intent = VpnService.prepare(context)
+                                if (intent != null) vpnPermissionLauncher.launch(intent) else onStartVpn(
+                                    context
+                                )
+                            }
                         }
-                        Icon(
-                            imageVector = Icons.Default.PowerSettingsNew,
-                            contentDescription = "Power",
-                            tint = when {
-                                isKillSwitchWaiting -> animatedIconColor.copy(alpha = 0.55f + 0.45f * pulseAlpha)
-                                isConnected -> animatedIconColor
-                                isDisconnecting || isConnecting -> animatedIconColor.copy(alpha = pulseAlpha)
-                                else -> animatedIconColor
-                            },
-                            modifier = Modifier.size(powerIconSize)
-                        )
-                    }
+                    )
                 }
                 }
                 }
@@ -1561,8 +1444,278 @@ fun DashboardContent(
         }
     }
 
-    SubscriptionUpdateOverlay(state = subscriptionUpdateState)
+    SubscriptionUpdateOverlay(
+        state = subscriptionUpdateState,
+        onCancel = onCancelSubscriptionUpdate
+    )
 }
+}
+
+@Composable
+private fun KillSwitchWaitingDot(color: Color) {
+    val pulse = rememberInfiniteTransition(label = "ks_status_dot_pulse")
+        .animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+            label = "ks_status_dot_alpha"
+        )
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .graphicsLayer { alpha = pulse.value }
+            .clip(CircleShape)
+            .background(color)
+    )
+}
+
+@Composable
+private fun UptimeStatusTile(
+    uptimeFlow: StateFlow<Long>,
+    connectionState: ConnectionState,
+    subTileBgColor: Color,
+    subTileBorderColor: Color,
+    uptimeActiveColor: Color,
+    uptimeBaseColor: Color,
+    subTileFontSize: TextUnit,
+    modifier: Modifier = Modifier
+) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val frozenUptimeMs by VpnStateManager.frozenUptimeMs.collectAsStateWithLifecycle()
+    val connectionStartTimeMs by VpnStateManager.connectionStartTimeFlow.collectAsStateWithLifecycle()
+    val fallbackUptimeSecs = if (
+        connectionState == ConnectionState.CONNECTED &&
+        frozenUptimeMs == null &&
+        connectionStartTimeMs <= 0L
+    ) {
+        uptimeFlow.collectAsStateWithLifecycle().value
+    } else {
+        0L
+    }
+    var tickCounter by remember { mutableStateOf(0L) }
+    LaunchedEffect(lifecycleOwner, connectionState, frozenUptimeMs, connectionStartTimeMs) {
+        if (frozenUptimeMs == null &&
+            connectionState == ConnectionState.CONNECTED &&
+            connectionStartTimeMs > 0L
+        ) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                tickCounter++
+                while (true) {
+                    val elapsedMs = (System.currentTimeMillis() - connectionStartTimeMs).coerceAtLeast(0L)
+                    val delayMs = (1000L - (elapsedMs % 1000L)).coerceIn(50L, 1000L)
+                    delay(delayMs)
+                    tickCounter++
+                }
+            }
+        }
+    }
+    val showActiveUptime = connectionState == ConnectionState.CONNECTED || frozenUptimeMs != null
+    val effectiveUptimeSecs = remember(tickCounter, connectionState, frozenUptimeMs, connectionStartTimeMs, fallbackUptimeSecs) {
+        val frozen = frozenUptimeMs
+        when {
+            frozen != null -> (frozen / 1000L).coerceAtLeast(0L)
+            connectionState == ConnectionState.CONNECTED && connectionStartTimeMs > 0L ->
+                ((System.currentTimeMillis() - connectionStartTimeMs) / 1000L).coerceAtLeast(0L)
+            connectionState == ConnectionState.CONNECTED -> fallbackUptimeSecs
+            else -> 0L
+        }
+    }
+    val formattedTime = remember(effectiveUptimeSecs, showActiveUptime, uptimeActiveColor, uptimeBaseColor) {
+        if (!showActiveUptime) {
+            buildAnnotatedString {
+                withStyle(SpanStyle(color = Color.White)) { append("00:00:00") }
+            }
+        } else if (effectiveUptimeSecs == -1L) {
+            buildAnnotatedString { append("Syncing") }
+        } else {
+            val h = effectiveUptimeSecs / 3600
+            val m = (effectiveUptimeSecs % 3600) / 60
+            val s = effectiveUptimeSecs % 60
+
+            fun androidx.compose.ui.text.AnnotatedString.Builder.appendTimeUnit(
+                value: Long,
+                forceColorAll: Boolean
+            ) {
+                val str = String.format(java.util.Locale.US, "%02d", value)
+                if (forceColorAll) {
+                    withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
+                } else if (value == 0L) {
+                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(str) }
+                } else if (value < 10L) {
+                    withStyle(SpanStyle(color = uptimeBaseColor)) { append(str[0].toString()) }
+                    withStyle(SpanStyle(color = uptimeActiveColor)) { append(str[1].toString()) }
+                } else {
+                    withStyle(SpanStyle(color = uptimeActiveColor)) { append(str) }
+                }
+            }
+
+            buildAnnotatedString {
+                appendTimeUnit(h, forceColorAll = false)
+                withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
+                appendTimeUnit(m, forceColorAll = effectiveUptimeSecs >= 3600)
+                withStyle(SpanStyle(color = uptimeBaseColor)) { append(":") }
+                appendTimeUnit(s, forceColorAll = effectiveUptimeSecs >= 60)
+            }
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(subTileBgColor)
+            .border(1.dp, subTileBorderColor, RoundedCornerShape(16.dp))
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (showActiveUptime && effectiveUptimeSecs == -1L) {
+            ShimmerText(
+                "Syncing",
+                Color.Gray.copy(alpha = 0.5f),
+                PrimaryCyan,
+                subTileFontSize
+            )
+        } else {
+            Text(
+                text = formattedTime,
+                fontSize = subTileFontSize,
+                fontWeight = FontWeight.Bold,
+                fontFamily = SoraFamily,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun PowerControlButton(
+    modifier: Modifier = Modifier,
+    connectionState: ConnectionState,
+    isConnected: Boolean,
+    isConnecting: Boolean,
+    isDisconnecting: Boolean,
+    isKillSwitchWaiting: Boolean,
+    isConnectEnabled: Boolean,
+    powerIconSize: Dp,
+    killSwitchAmber: Color,
+    onClick: () -> Unit
+) {
+    val targetBtnAccent = when {
+        isKillSwitchWaiting -> killSwitchAmber
+        connectionState == ConnectionState.DISCONNECTING -> Color(0xFFFF5252)
+        connectionState == ConnectionState.CANCELING -> Color.White
+        else -> PrimaryCyan
+    }
+
+    val animatedBtnBgColor by animateColorAsState(
+        targetValue = when {
+            isKillSwitchWaiting -> killSwitchAmber.copy(alpha = 0.16f)
+            isConnected || isDisconnecting -> targetBtnAccent.copy(alpha = 0.15f)
+            else -> SurfaceGlass
+        },
+        animationSpec = tween(durationMillis = 260),
+        label = "btnBgColor"
+    )
+    val animatedBorderColor by animateColorAsState(
+        targetValue = when {
+            isKillSwitchWaiting -> killSwitchAmber
+            isConnected || isDisconnecting -> targetBtnAccent
+            else -> BorderGlass
+        },
+        animationSpec = tween(durationMillis = 260),
+        label = "borderColor"
+    )
+    val animatedIconColor by animateColorAsState(
+        targetValue = when {
+            isKillSwitchWaiting -> killSwitchAmber
+            isConnected || isDisconnecting || isConnecting -> targetBtnAccent
+            else -> Color.White
+        },
+        animationSpec = tween(durationMillis = 260),
+        label = "iconColor"
+    )
+
+    val shouldPulse = isConnecting || isDisconnecting || isKillSwitchWaiting
+    val pulseState = if (shouldPulse) {
+        rememberInfiniteTransition(label = "btn_pulse").animateFloat(
+            initialValue = 0.3f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(800), RepeatMode.Reverse),
+            label = "pulse"
+        )
+    } else {
+        null
+    }
+    val killSwitchGlowBrush = remember(killSwitchAmber) {
+        Brush.radialGradient(
+            colors = listOf(
+                killSwitchAmber,
+                Color.Transparent
+            )
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(24.dp))
+            .background(animatedBtnBgColor)
+            .then(
+                if (isKillSwitchWaiting) {
+                    Modifier
+                } else {
+                    Modifier.border(
+                        width = 1.dp,
+                        color = animatedBorderColor,
+                        shape = RoundedCornerShape(24.dp)
+                    )
+                }
+            )
+            .clickable(enabled = isConnectEnabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isKillSwitchWaiting && pulseState != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .drawBehind {
+                        drawRect(
+                            brush = killSwitchGlowBrush,
+                            alpha = 0.16f + 0.14f * pulseState.value
+                        )
+                    }
+            )
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { alpha = 0.45f + 0.55f * pulseState.value }
+                    .border(
+                        width = 1.5.dp,
+                        color = animatedBorderColor,
+                        shape = RoundedCornerShape(24.dp)
+                    )
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.PowerSettingsNew,
+            contentDescription = "Power",
+            tint = animatedIconColor,
+            modifier = Modifier
+                .size(powerIconSize)
+                .then(
+                    if (pulseState != null) {
+                        Modifier.graphicsLayer {
+                            alpha = if (isKillSwitchWaiting) {
+                                0.55f + 0.45f * pulseState.value
+                            } else {
+                                pulseState.value
+                            }
+                        }
+                    } else {
+                        Modifier
+                    }
+                )
+        )
+    }
 }
 
 @Preview(showBackground = true, backgroundColor = 0xFF0D0D0D)
@@ -1574,8 +1727,7 @@ fun DashboardPreview() {
             networkInfo = NetworkInfo("1.2.3.4", "Preview Country", "us"),
             filteredProfiles = emptyList(),
             activeProfile = null,
-            speed = Pair("0 B/s", "0 B/s"),
-            rawSpeed = Pair(0L, 0L),
+            rawSpeedFlow = remember { MutableStateFlow(Pair(0L, 0L)) },
             pingResult = null,
             selectedProtocol = "OpenConnect",
             onProtocolSelected = {},
@@ -1602,7 +1754,7 @@ fun DashboardPreview() {
             isPerAppEnabled = false,
             isBypassMode = false,
             isRoutingPending = false,
-            currentLogs = emptyList(),
+            logsFlow = remember { MutableStateFlow(emptyList()) },
             onClearLogs = {},
             onSetPerAppEnabled = {},
             onSetBypassMode = {},
@@ -1735,7 +1887,11 @@ fun ServerSelectorButton(
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(if (rowHeight < 56.dp) 2.dp else 4.dp))
+                Spacer(
+                    modifier = Modifier.height(
+                        if (rowHeight < 50.dp) 1.dp else if (rowHeight < 56.dp) 2.dp else 4.dp
+                    )
+                )
                 AnimatedContent(
                     targetState = serverText to (activeProfile != null && activeProfile.protocol == selectedProtocol.title),
                     transitionSpec = {
@@ -1744,7 +1900,8 @@ fun ServerSelectorButton(
                     contentAlignment = Alignment.CenterStart,
                     label = "ServerSelectorTextTransition"
                 ) { (text, isActive) ->
-                    var nameFontSize by remember(text) { mutableStateOf(14.sp) }
+                    val initialNameFontSize = if (rowHeight < 50.dp) 13.sp else 14.sp
+                    var nameFontSize by remember(text, initialNameFontSize) { mutableStateOf(initialNameFontSize) }
                     Text(
                         text = text,
                         color = if (isActive) PrimaryCyan else Color.Gray,
@@ -1768,7 +1925,9 @@ fun ServerSelectorButton(
                 imageVector = Icons.Default.Dns,
                 contentDescription = "Server",
                 tint = PrimaryCyan,
-                modifier = Modifier.size(if (rowHeight < 56.dp) 22.dp else 24.dp)
+                modifier = Modifier.size(
+                    if (rowHeight < 50.dp) 20.dp else if (rowHeight < 56.dp) 22.dp else 24.dp
+                )
             )
         }
 
@@ -1983,7 +2142,8 @@ fun AutoFitSingleLineText(
     color: Color = TextPrimary,
     fontWeight: FontWeight = FontWeight.SemiBold,
     fontFamily: FontFamily = SoraFamily,
-    candidateFontSizes: List<TextUnit> = listOf(14.sp, 13.2.sp, 12.4.sp, 11.6.sp)
+    candidateFontSizes: List<TextUnit> = listOf(14.sp, 13.2.sp, 12.4.sp, 11.6.sp),
+    enableMarquee: Boolean = false
 ) {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -2002,6 +2162,7 @@ fun AutoFitSingleLineText(
             maxWidthPx,
             baseStyle,
             candidateFontSizes,
+            enableMarquee,
             density.density,
             density.fontScale
         ) {
@@ -2025,7 +2186,7 @@ fun AutoFitSingleLineText(
                 if (chosen != null) {
                     chosen to false
                 } else {
-                    (candidateFontSizes.lastOrNull() ?: 11.6.sp) to true
+                    (candidateFontSizes.lastOrNull() ?: 11.6.sp) to enableMarquee
                 }
             }
         }
@@ -2035,7 +2196,7 @@ fun AutoFitSingleLineText(
             style = baseStyle.copy(fontSize = resolvedFontSize),
             maxLines = 1,
             softWrap = false,
-            overflow = TextOverflow.Clip,
+            overflow = if (needsMarquee) TextOverflow.Clip else TextOverflow.Ellipsis,
             modifier = if (needsMarquee) {
                 Modifier.basicMarquee(
                     iterations = Int.MAX_VALUE,
@@ -2046,6 +2207,89 @@ fun AutoFitSingleLineText(
             } else {
                 Modifier
             }
+        )
+    }
+}
+
+@Composable
+internal fun FitSingleLineText(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    maxFontSize: TextUnit = 13.sp,
+    minFontSize: TextUnit = 10.5.sp,
+    stepSp: Float = 0.5f,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+    fontFamily: FontFamily = SoraFamily,
+    textAlign: TextAlign = TextAlign.Center
+) {
+    val resolvedColor = if (color == Color.Unspecified) {
+        androidx.compose.material3.LocalContentColor.current
+    } else {
+        color
+    }
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val baseStyle = remember(resolvedColor, fontWeight, fontFamily) {
+        TextStyle(
+            color = resolvedColor,
+            fontWeight = fontWeight,
+            fontFamily = fontFamily
+        )
+    }
+
+    BoxWithConstraints(
+        modifier = modifier,
+        contentAlignment = when (textAlign) {
+            TextAlign.Start, TextAlign.Left -> Alignment.CenterStart
+            TextAlign.End, TextAlign.Right -> Alignment.CenterEnd
+            else -> Alignment.Center
+        }
+    ) {
+        val maxWidthPx = constraints.maxWidth
+        val resolvedFontSize = remember(
+            text,
+            maxWidthPx,
+            baseStyle,
+            maxFontSize,
+            minFontSize,
+            stepSp,
+            density.density,
+            density.fontScale
+        ) {
+            if (maxWidthPx <= 0 || maxWidthPx == Constraints.Infinity || maxFontSize.value <= minFontSize.value) {
+                maxFontSize
+            } else {
+                val safeStep = stepSp.coerceAtLeast(0.25f)
+                var chosen = minFontSize
+                var currentSp = maxFontSize.value
+                while (currentSp >= minFontSize.value - 0.001f) {
+                    val candidate = currentSp.coerceAtLeast(minFontSize.value).sp
+                    val result = textMeasurer.measure(
+                        text = text,
+                        style = baseStyle.copy(fontSize = candidate),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip
+                    )
+                    if (result.size.width <= maxWidthPx) {
+                        chosen = candidate
+                        break
+                    }
+                    if (currentSp <= minFontSize.value + 0.001f) break
+                    currentSp = (currentSp - safeStep).coerceAtLeast(minFontSize.value)
+                }
+                chosen
+            }
+        }
+
+        Text(
+            text = text,
+            style = baseStyle.copy(fontSize = resolvedFontSize),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = textAlign
         )
     }
 }
@@ -2242,6 +2486,7 @@ fun ServerItemCard(
                         color = TextPrimary,
                         fontWeight = FontWeight.SemiBold,
                         fontFamily = SoraFamily,
+                        enableMarquee = true,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -2277,6 +2522,7 @@ fun ServerItemCard(
                     color = TextPrimary,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = SoraFamily,
+                    enableMarquee = true,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -2532,36 +2778,35 @@ private fun SubscriptionBannerCard(meta: SubscriptionBannerMeta) {
 
 @Composable
 fun SpeedTrackerRow(
-    downloadSpeed: String,
-    uploadSpeed: String,
-    downloadRaw: Long,
-    uploadRaw: Long,
+    rawSpeedFlow: StateFlow<Pair<Long, Long>>,
     connectionState: ConnectionState,
     rowHeight: Dp = 56.dp,
     horizontalGap: Dp = 16.dp
 ) {
+    val rawSpeed by rawSpeedFlow.collectAsStateWithLifecycle()
+    val isCompactRow = rowHeight < 50.dp
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(horizontalGap)
     ) {
         SpeedItem(
             label = "DownLink",
-            speed = downloadSpeed,
-            rawSpeed = downloadRaw,
+            rawSpeed = rawSpeed.first,
             icon = Icons.Default.FileDownload,
             color = PrimaryCyan,
             connectionState = connectionState,
+            isCompactRow = isCompactRow,
             modifier = Modifier
                 .weight(1f)
                 .height(rowHeight)
         )
         SpeedItem(
             label = "UpLink",
-            speed = uploadSpeed,
-            rawSpeed = uploadRaw,
+            rawSpeed = rawSpeed.second,
             icon = Icons.Default.FileUpload,
             color = PrimaryCyan,
             connectionState = connectionState,
+            isCompactRow = isCompactRow,
             modifier = Modifier
                 .weight(1f)
                 .height(rowHeight)
@@ -2572,11 +2817,11 @@ fun SpeedTrackerRow(
 @Composable
 fun SpeedItem(
     label: String,
-    speed: String,
     rawSpeed: Long,
     icon: ImageVector,
     color: Color,
     connectionState: ConnectionState,
+    isCompactRow: Boolean = false,
     modifier: Modifier
 ) {
     val rxTxBorderColor =
@@ -2587,20 +2832,23 @@ fun SpeedItem(
             .clip(RoundedCornerShape(12.dp))
             .background(SurfaceGlass)
             .border(1.dp, rxTxBorderColor, RoundedCornerShape(12.dp))
-            .padding(vertical = 4.dp, horizontal = 10.dp),
+            .padding(
+                vertical = if (isCompactRow) 2.dp else 4.dp,
+                horizontal = if (isCompactRow) 8.dp else 10.dp
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Text(
             text = label,
             color = TextSecondary,
-            fontSize = 11.sp,
+            fontSize = if (isCompactRow) 10.sp else 11.sp,
             fontFamily = SoraFamily,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis
         )
-        Spacer(modifier = Modifier.height(3.dp))
+        Spacer(modifier = Modifier.height(if (isCompactRow) 1.dp else 3.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
@@ -2609,29 +2857,31 @@ fun SpeedItem(
                 imageVector = icon,
                 contentDescription = null,
                 tint = color,
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(if (isCompactRow) 12.dp else 14.dp)
             )
             Spacer(modifier = Modifier.width(4.dp))
-            SpeedText(speedBytesLong = rawSpeed, tint = TextPrimary)
+            SpeedText(
+                speedBytesLong = rawSpeed,
+                tint = TextPrimary,
+                fontSize = if (isCompactRow) 11.sp else 12.sp
+            )
         }
     }
 }
 
 @Composable
-fun SpeedText(speedBytesLong: Long, tint: Color) {
-    val animatedSpeed by animateFloatAsState(
-        targetValue = speedBytesLong.toFloat(),
-        animationSpec = tween(durationMillis = 1000, easing = LinearEasing),
-        label = "speed_counting"
-    )
-
-    val speedText = remember(animatedSpeed) { formatBytesToSpeed(animatedSpeed.toLong()) }
+fun SpeedText(
+    speedBytesLong: Long,
+    tint: Color,
+    fontSize: TextUnit = 12.sp
+) {
+    val speedText = remember(speedBytesLong) { formatBytesToSpeed(speedBytesLong) }
 
     Text(
         text = speedText,
         color = tint,
         fontWeight = FontWeight.Bold,
-        fontSize = 12.sp,
+        fontSize = fontSize,
         fontFamily = SoraFamily,
         maxLines = 1,
         softWrap = false,
@@ -2659,8 +2909,16 @@ fun ProtocolSelector(
     onProtocolSelected: (VpnProtocolDisplay) -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
-    val iconSize = if (rowHeight < 66.dp) 20.dp else 24.dp
-    val labelGap = if (rowHeight < 66.dp) 4.dp else 6.dp
+    val iconSize = when {
+        rowHeight < 60.dp -> 18.dp
+        rowHeight < 66.dp -> 20.dp
+        else -> 24.dp
+    }
+    val labelGap = when {
+        rowHeight < 60.dp -> 3.dp
+        rowHeight < 66.dp -> 4.dp
+        else -> 6.dp
+    }
 
     Row(
         modifier = Modifier
@@ -3227,7 +3485,16 @@ fun AddServerSheetContent(
                         OutlinedTextField(
                             value = wgLocalAddress,
                             onValueChange = { wgLocalAddress = it },
-                            label = { Text("Addresses", color = TextSecondary, fontFamily = SoraFamily) },
+                            label = {
+                                Text(
+                                    "Addresses",
+                                    color = TextSecondary,
+                                    fontFamily = SoraFamily,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             placeholder = { Text("10.0.0.2/32", color = Color.Gray, fontFamily = SoraFamily) },
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = PrimaryCyan,
@@ -3236,14 +3503,32 @@ fun AddServerSheetContent(
                                 unfocusedTextColor = TextPrimary
                             ),
                             textStyle = TextStyle(fontFamily = SoraFamily, textDirection = TextDirection.Ltr),
-                            modifier = Modifier.weight(0.6f),
+                            modifier = Modifier.weight(0.55f),
                             singleLine = true
                         )
                         OutlinedTextField(
                             value = wgListenPort,
                             onValueChange = { wgListenPort = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("Listen port", color = TextSecondary, fontFamily = SoraFamily) },
-                            placeholder = { Text("(random)", color = Color.Gray, fontFamily = SoraFamily) },
+                            label = {
+                                Text(
+                                    "Listen port",
+                                    color = TextSecondary,
+                                    fontFamily = SoraFamily,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            placeholder = {
+                                Text(
+                                    "(random)",
+                                    color = Color.Gray,
+                                    fontFamily = SoraFamily,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = PrimaryCyan,
                                 unfocusedBorderColor = BorderGlass,
@@ -3251,7 +3536,7 @@ fun AddServerSheetContent(
                                 unfocusedTextColor = TextPrimary
                             ),
                             textStyle = TextStyle(fontFamily = SoraFamily, textDirection = TextDirection.Ltr),
-                            modifier = Modifier.weight(0.4f),
+                            modifier = Modifier.weight(0.45f),
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                         )
@@ -3452,15 +3737,24 @@ fun AddServerSheetContent(
                                 .weight(1f)
                                 .height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Description,
                                 contentDescription = "Config File",
-                                tint = PrimaryCyan
+                                tint = PrimaryCyan,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Config File", color = Color.White, fontFamily = SoraFamily)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            FitSingleLineText(
+                                text = "Config File",
+                                color = Color.White,
+                                maxFontSize = 13.5.sp,
+                                minFontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
                         }
                         Button(
                             onClick = { galleryLauncher.launch("image/*") },
@@ -3468,15 +3762,24 @@ fun AddServerSheetContent(
                                 .weight(1f)
                                 .height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.QrCode,
                                 contentDescription = "QR Code",
-                                tint = PrimaryCyan
+                                tint = PrimaryCyan,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("QR Code", color = Color.White, fontFamily = SoraFamily)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            FitSingleLineText(
+                                text = "QR Code",
+                                color = Color.White,
+                                maxFontSize = 13.5.sp,
+                                minFontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
                         }
                     }
                 }
@@ -3539,15 +3842,24 @@ fun AddServerSheetContent(
                                 .weight(1f)
                                 .height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         ) {
                             Icon(
                                 androidx.compose.material.icons.Icons.Default.ContentPaste,
                                 contentDescription = "Paste",
-                                tint = PrimaryCyan
+                                tint = PrimaryCyan,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Clipboard", color = Color.White, fontFamily = SoraFamily)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            FitSingleLineText(
+                                text = "Clipboard",
+                                color = Color.White,
+                                maxFontSize = 13.5.sp,
+                                minFontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
                         }
                         Button(
                             onClick = { galleryLauncher.launch("image/*") },
@@ -3555,15 +3867,24 @@ fun AddServerSheetContent(
                                 .weight(1f)
                                 .height(50.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = SurfaceGlass),
-                            shape = RoundedCornerShape(12.dp)
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         ) {
                             Icon(
                                 androidx.compose.material.icons.Icons.Default.QrCode,
                                 contentDescription = "QR Code",
-                                tint = PrimaryCyan
+                                tint = PrimaryCyan,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("QR Code", color = Color.White, fontFamily = SoraFamily)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            FitSingleLineText(
+                                text = "QR Code",
+                                color = Color.White,
+                                maxFontSize = 13.5.sp,
+                                minFontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
                         }
                     }
                 }
@@ -3795,13 +4116,17 @@ fun AddServerSheetContent(
                                     onClick = { showRegenerateWgKeyDialog = false },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                                     border = androidx.compose.foundation.BorderStroke(1.dp, BorderGlass),
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                                 ) {
                                     Text(
                                         text = "Cancel",
                                         color = TextSecondary,
                                         fontFamily = SoraFamily,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Button(
@@ -3814,13 +4139,17 @@ fun AddServerSheetContent(
                                         localSheetToast = "New key generated — copy public key to server"
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = PrimaryCyan),
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                                 ) {
                                     Text(
                                         text = "Generate",
                                         color = BackgroundDark,
                                         fontFamily = SoraFamily,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -3881,13 +4210,17 @@ fun AddServerSheetContent(
                                     onClick = { showDeleteConfirmDialog = false },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                                     border = BorderStroke(1.dp, BorderGlass),
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                                 ) {
                                     Text(
                                         text = "Cancel",
                                         color = TextSecondary,
                                         fontFamily = SoraFamily,
-                                        fontWeight = FontWeight.SemiBold
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Button(
@@ -3897,13 +4230,17 @@ fun AddServerSheetContent(
                                         onClose()
                                     },
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF3B30)),
-                                    shape = RoundedCornerShape(12.dp)
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                                 ) {
                                     Text(
                                         text = "Delete",
                                         color = Color.White,
                                         fontFamily = SoraFamily,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -3946,7 +4283,7 @@ fun ShimmerText(text: String, baseColor: Color, shimmerColor: Color, fontSize: T
 fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
     val infiniteTransition =
         androidx.compose.animation.core.rememberInfiniteTransition(label = "dots")
-    val alpha1 by infiniteTransition.animateFloat(
+    val alpha1 = infiniteTransition.animateFloat(
         initialValue = 0.2f,
         targetValue = 1f,
         animationSpec = androidx.compose.animation.core.infiniteRepeatable(
@@ -3957,7 +4294,7 @@ fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
         ),
         label = "d1"
     )
-    val alpha2 by infiniteTransition.animateFloat(
+    val alpha2 = infiniteTransition.animateFloat(
         initialValue = 0.2f,
         targetValue = 1f,
         animationSpec = androidx.compose.animation.core.infiniteRepeatable(
@@ -3968,7 +4305,7 @@ fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
         ),
         label = "d2"
     )
-    val alpha3 by infiniteTransition.animateFloat(
+    val alpha3 = infiniteTransition.animateFloat(
         initialValue = 0.2f,
         targetValue = 1f,
         animationSpec = androidx.compose.animation.core.infiniteRepeatable(
@@ -3986,7 +4323,7 @@ fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
             color = Color.White,
             fontSize = 14.sp,
             style = textStyle,
-            modifier = Modifier.alpha(alpha1)
+            modifier = Modifier.graphicsLayer { alpha = alpha1.value }
         )
         Spacer(modifier = Modifier.width(4.dp))
         Text(
@@ -3994,7 +4331,7 @@ fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
             color = Color.White,
             fontSize = 14.sp,
             style = textStyle,
-            modifier = Modifier.alpha(alpha2)
+            modifier = Modifier.graphicsLayer { alpha = alpha2.value }
         )
         Spacer(modifier = Modifier.width(4.dp))
         Text(
@@ -4002,7 +4339,7 @@ fun SmoothTypingDots(textStyle: androidx.compose.ui.text.TextStyle) {
             color = Color.White,
             fontSize = 14.sp,
             style = textStyle,
-            modifier = Modifier.alpha(alpha3)
+            modifier = Modifier.graphicsLayer { alpha = alpha3.value }
         )
     }
 }
@@ -4039,12 +4376,10 @@ fun NetworkInfoCard(
         animationSpec = tween(260),
         label = "networkCardKillSwitchScrim"
     )
-    // Always animate ("...") during transitioning and whenever the IP/location
-    // is still unresolved ("Detecting...") — both after connecting and after
-    // disconnecting — so the card transitions directly from "..." to the
-    // resolved IP, location, and flag together without flashing "Detecting...".
-    val isUnresolved = networkInfo.ip == "Detecting..." || networkInfo.ip == "Unknown" || networkInfo.ip == "0.0.0.0" || networkInfo.ip == "127.0.0.1" || networkInfo.location == "Detecting..."
-    val showLoading = isTransitioning || isUnresolved
+    // Animate ("...") only during active transitions or explicit "Detecting..." state;
+    // static unresolved states ("Unknown", "0.0.0.0", "127.0.0.1") must not spin forever.
+    val isActivelyDetecting = networkInfo.ip == "Detecting..." || networkInfo.location == "Detecting..."
+    val showLoading = isTransitioning || isActivelyDetecting
     // Coarse "which flag" key: drive AnimatedContent so the new VPN flag
     // cross-fades together with the IP and location text in one atomic step.
     val context = LocalContext.current
@@ -4139,20 +4474,22 @@ fun NetworkInfoCard(
 
             Box(modifier = Modifier
                 .matchParentSize()
-                .padding(if (isCompact) 16.dp else 20.dp)) {
+                .padding(if (isCompact) 14.dp else 20.dp)) {
                 // Retry / spinner at TopEnd — computed first so IP row can reserve space.
                 val hasError = networkInfo.ip.equals("Error", ignoreCase = true) ||
                     networkInfo.location == "Failed to fetch IP" ||
                     networkInfo.location.contains("Error", ignoreCase = true)
                 val isExitUnavailable = networkInfo.ip.equals("Unavailable", ignoreCase = true) ||
                     networkInfo.ip.equals("Unknown", ignoreCase = true) ||
+                    networkInfo.ip == "0.0.0.0" ||
+                    networkInfo.ip == "127.0.0.1" ||
                     networkInfo.ip.isBlank() ||
                     networkInfo.location.equals("Unavailable", ignoreCase = true) ||
                     networkInfo.location == "VPN exit unavailable" ||
                     networkInfo.location.contains("VPN exit unavailable", ignoreCase = true)
                 val isUnavailableOrError = hasError || isExitUnavailable
                 val showRetryIcon = isUnavailableOrError && !showLoading
-                val showSpinner = showLoading && isUnresolved
+                val showSpinner = showLoading && isActivelyDetecting
 
                 // Reserve 44dp at end when 36dp retry button / spinner is visible so IP row never overlaps it.
                 val ipRowEndPadding = if (showRetryIcon || showSpinner) 44.dp else 0.dp
@@ -4280,7 +4617,7 @@ fun NetworkInfoCard(
                     exit = fadeOut(tween(180)),
                     modifier = Modifier.align(Alignment.Center)
                 ) {
-                    val amberPulse by rememberInfiniteTransition(label = "ks_card_pulse")
+                    val amberPulse = rememberInfiniteTransition(label = "ks_card_pulse")
                         .animateFloat(
                             initialValue = 0.35f,
                             targetValue = 1f,
@@ -4302,8 +4639,9 @@ fun NetworkInfoCard(
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
+                                .graphicsLayer { alpha = amberPulse.value }
                                 .clip(CircleShape)
-                                .background(Color(0xFFFBBF24).copy(alpha = amberPulse))
+                                .background(Color(0xFFFBBF24))
                         )
                         Icon(
                             imageVector = Icons.Rounded.Shield,
@@ -4401,11 +4739,19 @@ fun RoutingSelectorButton(
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(if (rowHeight < 56.dp) 2.dp else 4.dp))
+            Spacer(
+                modifier = Modifier.height(
+                    if (rowHeight < 50.dp) 1.dp else if (rowHeight < 56.dp) 2.dp else 4.dp
+                )
+            )
             Text(
                 text = currentMode,
                 color = PrimaryCyan,
-                fontSize = if (currentMode.contains("except")) 12.5.sp else 14.sp,
+                fontSize = when {
+                    rowHeight < 50.dp -> if (currentMode.contains("except")) 11.5.sp else 13.sp
+                    currentMode.contains("except") -> 12.5.sp
+                    else -> 14.sp
+                },
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 softWrap = false,
@@ -4417,7 +4763,9 @@ fun RoutingSelectorButton(
             imageVector = androidx.compose.material.icons.Icons.AutoMirrored.Filled.AltRoute,
             contentDescription = "Split Tunneling",
             tint = PrimaryCyan,
-            modifier = Modifier.size(if (rowHeight < 56.dp) 22.dp else 24.dp)
+            modifier = Modifier.size(
+                if (rowHeight < 50.dp) 20.dp else if (rowHeight < 56.dp) 22.dp else 24.dp
+            )
         )
     }
 }
@@ -5020,15 +5368,17 @@ fun AppRoutingScreen(
                                     }
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 10.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
+                                    FitSingleLineText(
                                         text = "Allow Only",
                                         color = allowPillText,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (isAllowSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontFamily = SoraFamily
+                                        maxFontSize = 13.sp,
+                                        minFontSize = 10.5.sp,
+                                        fontWeight = if (isAllowSelected) FontWeight.Bold else FontWeight.Medium
                                     )
                                 }
                             }
@@ -5057,15 +5407,17 @@ fun AppRoutingScreen(
                                     }
                             ) {
                                 Box(
-                                    modifier = Modifier.padding(vertical = 10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 10.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
+                                    FitSingleLineText(
                                         text = "Bypass Selected",
                                         color = bypassPillText,
-                                        fontSize = 13.sp,
-                                        fontWeight = if (isBypassSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontFamily = SoraFamily
+                                        maxFontSize = 13.sp,
+                                        minFontSize = 10.5.sp,
+                                        fontWeight = if (isBypassSelected) FontWeight.Bold else FontWeight.Medium
                                     )
                                 }
                             }
@@ -5179,6 +5531,7 @@ fun AppRoutingScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -5196,6 +5549,8 @@ fun AppRoutingScreen(
                             fontSize = 12.sp,
                             fontWeight = if (isAllSelected) FontWeight.Bold else FontWeight.Medium,
                             fontFamily = SoraFamily,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
@@ -5214,6 +5569,8 @@ fun AppRoutingScreen(
                             fontSize = 12.sp,
                             fontWeight = if (isSelectedTab) FontWeight.Bold else FontWeight.Medium,
                             fontFamily = SoraFamily,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                         )
                     }
@@ -5243,7 +5600,9 @@ fun AppRoutingScreen(
                                 color = if (showSystemApps) PrimaryCyan else Color(0xFF94A3B8),
                                 fontSize = 12.sp,
                                 fontWeight = if (showSystemApps) FontWeight.Bold else FontWeight.Medium,
-                                fontFamily = SoraFamily
+                                fontFamily = SoraFamily,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -5484,7 +5843,13 @@ fun TopHeader(
                 imageVector = androidx.compose.material.icons.Icons.Default.Menu,
                 contentDescription = "Menu",
                 tint = PrimaryCyan,
-                modifier = Modifier.size(if (barHeight < 54.dp) 26.dp else 30.dp)
+                modifier = Modifier.size(
+                    when {
+                        barHeight < 48.dp -> 22.dp
+                        barHeight < 54.dp -> 26.dp
+                        else -> 30.dp
+                    }
+                )
             )
         }
 
@@ -5505,7 +5870,7 @@ fun TopHeader(
                 Text(
                     text = "Live Log",
                     color = PrimaryCyan,
-                    fontSize = 16.sp,
+                    fontSize = if (barHeight < 50.dp) 14.5.sp else 16.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = SoraFamily,
                     maxLines = 1,
@@ -5514,23 +5879,28 @@ fun TopHeader(
                 )
             }
 
-            // Smart LED Logic
-            val isIdle = connectionState == ConnectionState.DISCONNECTED || !hasActiveProfile
-            val dotColor = when (connectionState) {
-                ConnectionState.CONNECTING, ConnectionState.RECONNECTING, ConnectionState.CONNECTED -> PrimaryCyan
-                ConnectionState.DISCONNECTING, ConnectionState.ERROR, ConnectionState.CANCELING -> Color(
-                    0xFFFF5252
-                )
+            LiveLogStatusDot(connectionState = connectionState)
+        }
+    }
+}
 
-                else -> Color.White
-            }
-            val isConnecting =
-                connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING
+@Composable
+private fun LiveLogStatusDot(connectionState: ConnectionState) {
+    val dotColor = when (connectionState) {
+        ConnectionState.CONNECTING, ConnectionState.RECONNECTING, ConnectionState.CONNECTED -> PrimaryCyan
+        ConnectionState.DISCONNECTING, ConnectionState.ERROR, ConnectionState.CANCELING -> Color(0xFFFF5252)
+        else -> Color.White
+    }
+    val isConnecting =
+        connectionState == ConnectionState.CONNECTING || connectionState == ConnectionState.RECONNECTING
+    val isTransient = isConnecting ||
+        connectionState == ConnectionState.DISCONNECTING ||
+        connectionState == ConnectionState.CANCELING
 
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
+        if (isTransient) {
             val infiniteTransition = rememberInfiniteTransition(label = "pulse")
-
-            // ALWAYS provide a non-zero duration (e.g., 1000) to prevent divide-by-zero crashes
-            val pulseAlpha by infiniteTransition.animateFloat(
+            val pulseAlpha = infiniteTransition.animateFloat(
                 initialValue = 0.3f,
                 targetValue = 1f,
                 animationSpec = infiniteRepeatable(
@@ -5539,44 +5909,48 @@ fun TopHeader(
                 ),
                 label = "pulse_alpha"
             )
-
-            val haloScale by infiniteTransition.animateFloat(
-                initialValue = 1f,
-                targetValue = 3f,
-                animationSpec = infiniteRepeatable(tween(800), RepeatMode.Restart),
-                label = "halo_scale"
-            )
-
-            val haloAlpha by infiniteTransition.animateFloat(
-                initialValue = 0.6f,
-                targetValue = 0f,
-                animationSpec = infiniteRepeatable(tween(800), RepeatMode.Restart),
-                label = "halo_alpha"
-            )
-
-            // Override animation when Idle
-            val finalAlpha = if (isIdle) 1f else pulseAlpha
-
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
-                if (isConnecting) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .scale(haloScale)
-                            .alpha(haloAlpha)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                }
+            if (isConnecting) {
+                val haloScale = infiniteTransition.animateFloat(
+                    initialValue = 1f,
+                    targetValue = 3f,
+                    animationSpec = infiniteRepeatable(tween(800), RepeatMode.Restart),
+                    label = "halo_scale"
+                )
+                val haloAlpha = infiniteTransition.animateFloat(
+                    initialValue = 0.6f,
+                    targetValue = 0f,
+                    animationSpec = infiniteRepeatable(tween(800), RepeatMode.Restart),
+                    label = "halo_alpha"
+                )
                 Box(
                     modifier = Modifier
                         .size(10.dp)
-                        .alpha(finalAlpha)
+                        .graphicsLayer {
+                            val s = haloScale.value
+                            scaleX = s
+                            scaleY = s
+                            alpha = haloAlpha.value
+                        }
                         .clip(CircleShape)
                         .background(dotColor)
-                        .border(1.dp, dotColor.copy(alpha = 0.5f), CircleShape)
                 )
             }
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .graphicsLayer { alpha = pulseAlpha.value }
+                    .clip(CircleShape)
+                    .background(dotColor)
+                    .border(1.dp, dotColor.copy(alpha = 0.5f), CircleShape)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+                    .border(1.dp, dotColor.copy(alpha = 0.5f), CircleShape)
+            )
         }
     }
 }
@@ -6429,11 +6803,20 @@ fun ServerListFullScreen(
 
 @Composable
 fun LiveLogFullScreen(
-    logs: List<String>,
+    logsFlow: StateFlow<List<String>>,
     protocol: String,
     onClear: () -> Unit,
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    onStartLogViewer: (String) -> Unit = {},
+    onStopLogViewer: () -> Unit = {}
 ) {
+    val logs by logsFlow.collectAsStateWithLifecycle()
+    DisposableEffect(protocol) {
+        onStartLogViewer(protocol)
+        onDispose {
+            onStopLogViewer()
+        }
+    }
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
     var copyToastMessage by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(copyToastMessage) {
@@ -6444,16 +6827,6 @@ fun LiveLogFullScreen(
     }
 
     val displayProtocol = if (protocol == "OpenConnect") "AnyConnect" else protocol
-    val livePulseTransition = rememberInfiniteTransition(label = "live_log_stream_pulse")
-    val liveDotAlpha by livePulseTransition.animateFloat(
-        initialValue = 0.40f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "liveDotAlpha"
-    )
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         BackHandler(enabled = true) { onNavigateBack() }
@@ -6611,60 +6984,6 @@ fun LiveLogFullScreen(
                         .background(Color(0xFF070E17))
                         .border(1.dp, PrimaryCyan.copy(alpha = 0.18f), RoundedCornerShape(18.dp))
                 ) {
-                    // Terminal Status Strip
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Color(0xFF0B1524))
-                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .alpha(liveDotAlpha)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF34D399))
-                            )
-                            Text(
-                                text = "LIVE STREAM",
-                                color = PrimaryCyan,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                letterSpacing = 1.1.sp,
-                                maxLines = 1
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(PrimaryCyan.copy(alpha = 0.10f))
-                                .border(1.dp, PrimaryCyan.copy(alpha = 0.28f), RoundedCornerShape(999.dp))
-                                .padding(horizontal = 10.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = displayProtocol,
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                fontFamily = SoraFamily,
-                                maxLines = 1
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(
-                        thickness = 1.dp,
-                        color = Color.White.copy(alpha = 0.06f)
-                    )
-
                     if (logs.isEmpty()) {
                         Box(
                             modifier = Modifier

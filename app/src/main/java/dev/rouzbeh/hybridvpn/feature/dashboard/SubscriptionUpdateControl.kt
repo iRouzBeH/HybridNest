@@ -19,7 +19,8 @@ data class SubscriptionUpdateState(
     val phase: SubscriptionUpdatePhase = SubscriptionUpdatePhase.IDLE,
     val targetGroupName: String? = null,
     val targetDisplayName: String? = null,
-    val detailText: String? = null
+    val detailText: String? = null,
+    val canCancel: Boolean = false
 ) {
     val isLocked: Boolean get() = phase != SubscriptionUpdatePhase.IDLE
 }
@@ -33,6 +34,7 @@ object SubscriptionUpdatePolicy {
     const val FAILURE_DISPLAY_MS = 850L
     const val CONNECT_TIMEOUT_MS = 15_000
     const val READ_TIMEOUT_MS = 20_000
+    const val CANCEL_BUTTON_DELAY_MS = 5_000L
 
     /**
      * Determines whether a new subscription update can be initiated.

@@ -5,6 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -36,6 +37,15 @@ interface VpnProfileDao {
 
     @Query("UPDATE vpn_profiles SET isActive = 1 WHERE id = :id")
     suspend fun setActiveProfile(id: Int)
+
+    @Query("UPDATE vpn_profiles SET ping = :ping WHERE id = :id")
+    suspend fun updatePing(id: Int, ping: Long)
+
+    @Transaction
+    suspend fun setExclusiveActiveProfile(id: Int) {
+        deactivateAll()
+        setActiveProfile(id)
+    }
 
     @Query("SELECT * FROM vpn_profiles WHERE id = :id LIMIT 1")
     suspend fun getProfileById(id: Int): VpnProfile?

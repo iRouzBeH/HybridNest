@@ -42,6 +42,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.milliseconds
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -52,11 +53,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var isIntentionalReconnect = false
     private var isInitialStateEmission = true
     private var logcatJob: Job? = null
+    private val logcatProcessRef = AtomicReference<Process?>(null)
+    private val seenLogcatLinesLock = Any()
+    private val seenLogcatLinesByProtocol = HashMap<String, LinkedHashSet<String>>()
     private var networkFetchJob: Job? = null
     private var offlineRecoveryJob: Job? = null
     private var offlineNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var postConnectCheckJob: Job? = null
     private var cancelJob: Job? = null
+    private var serverSwitchJob: Job? = null
+    private var wireGuardPingJob: Job? = null
+    private val singleServerPingJobs = ConcurrentHashMap<Int, Job>()
+    private var subscriptionUpdateJob: Job? = null
+    private val activeSubscriptionConnection = AtomicReference<HttpURLConnection?>(null)
+    private val subscriptionUpdateCancelled = AtomicBoolean(false)
 
     private val disconnectCoordinator = DisconnectCoordinator(
         scope = viewModelScope,
@@ -164,34 +174,92 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun appendLog(protocol: String, log: String) { LogStore.append(protocol, log) }
 
-    private fun startLogcatCapture(protocol: String) {
-        logcatJob?.cancel()
+    fun onLogViewerOpened(protocol: String) {
+        onLogViewerClosed()
         logcatJob = viewModelScope.launch(Dispatchers.IO) {
+            var process: Process? = null
             try {
-                Runtime.getRuntime().exec("logcat -c").waitFor()
-                val cmd = when (protocol) {
-                    "v2rayNG", "WireGuard" ->
-                        "logcat -v time HybridNestVPN:D GoLog:D libv2ray:D Go:D AndroidRuntime:E DEBUG:E libc:E System.err:W *:S"
-                    else ->
-                        "logcat -v time OpenConnect:D HybridNestJNI:D HybridNestVPN:D VPNService:D AndroidRuntime:E DEBUG:E libc:E *:S"
-                }
-                val process = Runtime.getRuntime().exec(cmd)
-                val reader = process.inputStream.bufferedReader()
-                while (this.isActive) {
-                    val line = reader.readLine()
-                    if (line != null && !line.contains("beginning of main")) {
+                val cmd = buildLogcatCommand(protocol)
+                process = Runtime.getRuntime().exec(cmd)
+                logcatProcessRef.set(process)
+                if (!isActive) return@launch
+
+                process.inputStream.bufferedReader().use { reader ->
+                    while (isActive) {
+                        val line = reader.readLine() ?: break
+                        if (line.contains("beginning of main")) continue
+                        if (!markLogcatLineIfNew(protocol, line)) continue
                         val cleanLine = if (line.contains(": ")) line.substringAfter(": ") else line
-                        if (cleanLine.isNotBlank() && !cleanLine.contains("No work to do") && !cleanLine.contains("DTLS packet") && !cleanLine.contains("RpcSession") && !cleanLine.contains("IpcRuntime")) {
-                            appendLog(protocol, cleanLine)
+                        if (cleanLine.isNotBlank() &&
+                            !cleanLine.contains("No work to do") &&
+                            !cleanLine.contains("DTLS packet") &&
+                            !cleanLine.contains("RpcSession") &&
+                            !cleanLine.contains("IpcRuntime")
+                        ) {
+                            appendLog(protocol, LogRedactor.redact(cleanLine))
                         }
-                    } else {
-                        delay(200)
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                appendLog(protocol, "Logcat capture error: ${e.message}")
+                if (isActive && logcatProcessRef.get() === process) {
+                    appendLog(protocol, LogRedactor.redact("Logcat capture error: ${e.message}"))
+                }
+            } finally {
+                if (process != null) {
+                    logcatProcessRef.compareAndSet(process, null)
+                    destroyProcessSafely(process)
+                }
             }
         }
+    }
+
+    fun onLogViewerClosed() {
+        val proc = logcatProcessRef.getAndSet(null)
+        destroyProcessSafely(proc)
+        logcatJob?.cancel()
+        logcatJob = null
+    }
+
+    private fun buildLogcatCommand(protocol: String): Array<String> = when (protocol) {
+        "v2rayNG", "WireGuard" -> arrayOf(
+            "logcat", "-v", "time", "-T", "150",
+            "HybridNestVPN:D", "GoLog:D", "libv2ray:D", "Go:D",
+            "AndroidRuntime:E", "DEBUG:E", "libc:E", "System.err:W", "*:S"
+        )
+        else -> arrayOf(
+            "logcat", "-v", "time", "-T", "150",
+            "OpenConnect:D", "HybridNestJNI:D", "HybridNestVPN:D", "VPNService:D",
+            "AndroidRuntime:E", "DEBUG:E", "libc:E", "*:S"
+        )
+    }
+
+    private fun markLogcatLineIfNew(protocol: String, rawLine: String): Boolean {
+        synchronized(seenLogcatLinesLock) {
+            val seen = seenLogcatLinesByProtocol.getOrPut(protocol) { LinkedHashSet() }
+            if (!seen.add(rawLine)) return false
+            if (seen.size > 600) {
+                val it = seen.iterator()
+                if (it.hasNext()) {
+                    it.next()
+                    it.remove()
+                }
+            }
+            return true
+        }
+    }
+
+    private fun destroyProcessSafely(process: Process?) {
+        if (process == null) return
+        try {
+            process.destroy()
+        } catch (_: Throwable) {}
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && process.isAlive) {
+                process.destroyForcibly()
+            }
+        } catch (_: Throwable) {}
     }
 
     private val _uptime = MutableStateFlow(0L)
@@ -249,10 +317,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     private var pingJob: Job? = null
 
+    private fun clearLivePing() {
+        pingJob?.cancel()
+        pingJob = null
+        _pingResult.value = null
+    }
+
     private suspend fun activateProfileAndRemember(profile: VpnProfile) {
         settingsRepository.setLastServerId(profile.protocol, profile.id)
-        dao.deactivateAll()
-        dao.setActiveProfile(profile.id)
+        dao.setExclusiveActiveProfile(profile.id)
     }
 
     // Subscription-info detection is shared with DashboardScreen so the UI and
@@ -308,8 +381,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             dev.rouzbeh.hybridvpn.service.VpnActionBus.disconnectFlow.collect {
                 val current = VpnStateManager.connectionState.value
-                if (current == ConnectionState.DISCONNECTING || current == ConnectionState.CANCELING || current.isTerminal) {
-                    android.util.Log.d("DashboardViewModel", "disconnectFlow: already $current, ignoring duplicate signal")
+                if (current == ConnectionState.DISCONNECTING ||
+                    current == ConnectionState.CANCELING ||
+                    current == ConnectionState.RECONNECTING ||
+                    isIntentionalReconnect ||
+                    current.isTerminal
+                ) {
+                    android.util.Log.d("DashboardViewModel", "disconnectFlow: state=$current, intentionalReconnect=$isIntentionalReconnect, ignoring duplicate signal")
                 } else {
                     cancelConnection(getApplication())
                 }
@@ -367,8 +445,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     if (savedId != null) {
                         val savedProfile = dao.getProfileById(savedId)
                         if (savedProfile != null && savedProfile.protocol == targetProtocol) {
-                            dao.deactivateAll()
-                            dao.setActiveProfile(savedId)
+                            dao.setExclusiveActiveProfile(savedId)
                         } else {
                             settingsRepository.clearLastServerId(targetProtocol)
                         }
@@ -396,13 +473,25 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         registerOfflineNetworkCallback()
 
         viewModelScope.launch {
+            VpnStateManager.isWaitingForNetwork.collect { waiting ->
+                if (waiting) {
+                    postConnectCheckJob?.cancel()
+                    clearLivePing()
+                }
+            }
+        }
+
+        viewModelScope.launch {
             connectionState.collect { state ->
                 if (isIntentionalReconnect) {
                     if (state == ConnectionState.CONNECTED || state == ConnectionState.ERROR || state == ConnectionState.FAILED) {
                         isIntentionalReconnect = false
                     } else {
+                        clearLivePing()
                         VpnStateManager.stopEngine(getApplication())
-                        VpnStateManager.updateState(ConnectionState.RECONNECTING)
+                        if (state != ConnectionState.RECONNECTING) {
+                            VpnStateManager.updateState(ConnectionState.RECONNECTING)
+                        }
                         return@collect
                     }
                 }
@@ -418,6 +507,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     networkFetchJob?.cancel()
                     postConnectCheckJob?.cancel()
                     cancelJob?.cancel()
+                    clearLivePing()
                     VpnStateManager.updateNetworkInfo("Detecting...", "Detecting...", "un")
                     _uptime.value = 0L // Force zero during connection phase
                     // Only clear logs when a NEW connection is about to be established,
@@ -431,26 +521,30 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     if (!isInitialStateEmission) {
                         clearLogs(activeProfile.value?.protocol ?: _selectedProtocol.value)
                     }
-                    logcatJob?.cancel()
-                    startLogcatCapture(activeProfile.value?.protocol ?: _selectedProtocol.value)
+                } else if (state == ConnectionState.RECONNECTING) {
+                    ++ipLookupSessionId
+                    networkFetchJob?.cancel()
+                    postConnectCheckJob?.cancel()
+                    clearLivePing()
+                    VpnStateManager.updateNetworkInfo("Detecting...", "Detecting...", "un")
                 } else if (state == ConnectionState.DISCONNECTING || state == ConnectionState.CANCELING) {
                     ++ipLookupSessionId
                     networkFetchJob?.cancel()
                     postConnectCheckJob?.cancel()
+                    clearLivePing()
                     VpnStateManager.updateNetworkInfo("Detecting...", "Detecting...", "un")
                 } else if (state.isTerminal) {
                     disconnectCoordinator.onStateChanged(state)
                     postConnectCheckJob?.cancel()
+                    clearLivePing()
                     VpnStateManager.stopEngine(getApplication())
                     if (isInitialStateEmission) {
                         isInitialStateEmission = false
                     } else {
                         // Only stop things, do not reset persistent state here; VpnStateManager handles that internally
                         // when transitions actually happen natively, not just on UI reconnection.
-                        logcatJob?.cancel()
                         stopUptime()
                         _uptime.value = 0L
-                        _pingResult.value = null
                         VpnStateManager.updateSelectionLockedState(false)
 
                         VpnStateManager.updateNetworkInfo("Detecting...", "Detecting...", "un")
@@ -491,6 +585,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         delay(2000.milliseconds)
                         if (isActive &&
                             connectionState.value == ConnectionState.CONNECTED &&
+                            !VpnStateManager.isWaitingForNetwork.value &&
                             VpnStateManager.currentSessionId == connectedSessionId
                         ) {
                             fetchCurrentNetworkInfo()
@@ -505,6 +600,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private fun startUptime() {
         uptimeJob?.cancel()
         if (connectionState.value != ConnectionState.CONNECTED) return
+        if (VpnStateManager.connectionStartTime > 0L) return
         uptimeJob = viewModelScope.launch(Dispatchers.IO) {
             while (true) {
                 delay(1000)
@@ -546,8 +642,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         _pendingRestoredProfile.value = savedProfile
                     }
                     if (dao.getActiveProfile().firstOrNull()?.id != currentSavedId) {
-                        dao.deactivateAll()
-                        dao.setActiveProfile(currentSavedId)
+                        dao.setExclusiveActiveProfile(currentSavedId)
                     }
                 }
             } else {
@@ -560,43 +655,65 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun testPing(ipToPing: String = "8.8.8.8") {
-        if (connectionState.value != ConnectionState.CONNECTED) return // Guard against early execution
+        if (VpnStateManager.connectionState.value != ConnectionState.CONNECTED ||
+            VpnStateManager.isWaitingForNetwork.value
+        ) {
+            return
+        }
+        val sessionAtStart = VpnStateManager.currentSessionId
         pingJob?.cancel()
         pingJob = viewModelScope.launch(Dispatchers.IO) {
-            _pingResult.value = "Testing..."
-            val activeProto = activeProfile.value?.protocol ?: _selectedProtocol.value
-            if (activeProto == "v2rayNG" || activeProto == "WireGuard") {
-                val rtt = V2RayManager.measureRealPing()
-                _pingResult.value = if (rtt >= 0) "$rtt ms" else "Timeout"
-                return@launch
+            fun canPublish(): Boolean {
+                return isActive &&
+                    VpnStateManager.connectionState.value == ConnectionState.CONNECTED &&
+                    !VpnStateManager.isWaitingForNetwork.value &&
+                    VpnStateManager.currentSessionId == sessionAtStart
             }
-            try {
-                val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-                val vpnNetwork = cm.allNetworks.firstOrNull { net ->
-                    cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-                }
-                if (vpnNetwork != null) {
-                    val start = System.currentTimeMillis()
-                    java.net.Socket().use { socket ->
-                        vpnNetwork.bindSocket(socket)
-                        socket.connect(java.net.InetSocketAddress("1.1.1.1", 53), 3000)
-                    }
-                    val rtt = System.currentTimeMillis() - start
-                    _pingResult.value = "$rtt ms"
+
+            if (!canPublish()) return@launch
+            _pingResult.value = "Testing..."
+
+            val result: String = try {
+                val activeProto = activeProfile.value?.protocol ?: _selectedProtocol.value
+                if (activeProto == "v2rayNG" || activeProto == "WireGuard") {
+                    val rtt = V2RayManager.measureRealPing(settingsRepository.getPingTestUrl())
+                    if (rtt >= 0) "$rtt ms" else "Timeout"
                 } else {
-                    val process = Runtime.getRuntime().exec("ping -c 1 -w 2 $ipToPing")
-                    val reader = process.inputStream.bufferedReader()
-                    var rtt = -1.0
-                    reader.forEachLine { line ->
-                        if (line.contains("time=")) {
-                            val timeStr = line.substringAfter("time=").substringBefore(" ms")
-                            rtt = timeStr.toDouble()
-                        }
+                    val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    val vpnNetwork = cm.allNetworks.firstOrNull { net ->
+                        cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
                     }
-                    process.waitFor()
-                    _pingResult.value = if (rtt >= 0) "${rtt.toInt()} ms" else "Timeout"
+                    if (vpnNetwork != null) {
+                        val start = System.currentTimeMillis()
+                        java.net.Socket().use { socket ->
+                            vpnNetwork.bindSocket(socket)
+                            socket.connect(java.net.InetSocketAddress("1.1.1.1", 53), 4500)
+                        }
+                        val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                        "$rtt ms"
+                    } else {
+                        val process = Runtime.getRuntime().exec("ping -c 1 -w 4 $ipToPing")
+                        val reader = process.inputStream.bufferedReader()
+                        var rtt = -1.0
+                        reader.forEachLine { line ->
+                            if (line.contains("time=")) {
+                                val timeStr = line.substringAfter("time=").substringBefore(" ms")
+                                rtt = timeStr.toDouble()
+                            }
+                        }
+                        process.waitFor()
+                        if (rtt >= 0) "${rtt.toInt()} ms" else "Timeout"
+                    }
                 }
-            } catch (_: Exception) { _pingResult.value = "Error" }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                "Error"
+            }
+
+            if (canPublish()) {
+                _pingResult.value = result
+            }
         }
     }
 
@@ -1061,12 +1178,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         if (connectionState.value != ConnectionState.CONNECTED &&
             connectionState.value != ConnectionState.RECONNECTING
         ) return
+        cancelAllBackgroundServerPings()
+        clearLivePing()
         showToast("Reconnecting with updated routing settings…")
         viewModelScope.launch {
             try {
                 // Full teardown (native engine included) before re-establishing, so the
                 // new TUN is built from the latest policy snapshot.
-                VpnStateManager.updateState(ConnectionState.CANCELING)
+                isIntentionalReconnect = true
+                VpnStateManager.updateState(ConnectionState.RECONNECTING)
                 val sessionAtStop = RoutingPolicyStatus.lastApplied.value?.sessionId ?: VpnStateManager.currentSessionId
                 val completed = awaitTeardownAfterStop(
                     timeoutMs = 10_000L,
@@ -1075,7 +1195,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     // Send the authoritative stop ONCE. The service ignores duplicate stop
                     // requests per session, so re-sending FORCE_STOP later would be a no-op
                     // at best and a fresh-service-spawn at worst — do not do it.
-                    val forceStopIntent = Intent(context, HybridVpnService::class.java).apply { action = "ACTION_FORCE_STOP" }
+                    val forceStopIntent = Intent(context, HybridVpnService::class.java).apply {
+                        action = "ACTION_FORCE_STOP"
+                        putExtra(HybridVpnService.EXTRA_IS_RECONNECT, true)
+                        if (sessionAtStop > 0L) {
+                            putExtra(HybridVpnService.EXTRA_STOP_TARGET_SESSION_ID, sessionAtStop)
+                        }
+                    }
                     try {
                         context.startService(forceStopIntent)
                     } catch (_: Throwable) {
@@ -1094,22 +1220,43 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
                 // If allow mode became empty, refuse to reconnect into global mode.
                 routingRefusalReason()?.let { reason ->
+                    isIntentionalReconnect = false
+                    dispatchVpnStop(context, isReconnect = false)
                     showToast(reason)
                     VpnStateManager.updateState(ConnectionState.ERROR)
                     return@launch
                 }
-                startVpn(context)
+                startVpn(context, explicitProfile = activeProfile.value, isReconnect = true)
             } catch (e: Exception) {
+                isIntentionalReconnect = false
+                dispatchVpnStop(context, isReconnect = false)
                 android.util.Log.e("DashboardViewModel", LogRedactor.redact("reconnectWithLatestPolicy failed: ${e.javaClass.simpleName}: ${e.message}"))
                 VpnStateManager.updateState(ConnectionState.ERROR)
             }
         }
     }
 
-    fun startVpn(context: Context) {
-        val currentProfile = activeProfile.value
-        if (currentProfile == null || currentProfile.protocol != _selectedProtocol.value) return
+    fun startVpn(
+        context: Context,
+        explicitProfile: VpnProfile? = null,
+        isReconnect: Boolean = false
+    ) {
+        cancelAllBackgroundServerPings()
+        clearLivePing()
+        val currentProfile = explicitProfile ?: activeProfile.value
+        if (currentProfile == null || currentProfile.protocol != _selectedProtocol.value) {
+            if (isReconnect) {
+                isIntentionalReconnect = false
+                dispatchVpnStop(context, isReconnect = false)
+                VpnStateManager.updateState(ConnectionState.DISCONNECTED)
+            }
+            return
+        }
         routingRefusalReason()?.let { reason ->
+            if (isReconnect) {
+                isIntentionalReconnect = false
+                dispatchVpnStop(context, isReconnect = false)
+            }
             showToast(reason)
             VpnStateManager.updateState(ConnectionState.ERROR)
             return
@@ -1119,23 +1266,37 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         networkFetchJob?.cancel()
         postConnectCheckJob?.cancel()
         cancelJob?.cancel()
-        VpnStateManager.updateState(ConnectionState.CONNECTING)
+        VpnStateManager.updateState(if (isReconnect) ConnectionState.RECONNECTING else ConnectionState.CONNECTING)
 
         viewModelScope.launch {
             try {
                 val intent = Intent(context, HybridVpnService::class.java).apply {
                     action = HybridVpnService.ACTION_START_VPN
                     putExtra(HybridVpnService.EXTRA_PROTOCOL, currentProfile.protocol)
+                    putExtra(HybridVpnService.EXTRA_IS_RECONNECT, isReconnect)
                 }
                 context.startService(intent)
-            } catch (e: Exception) { VpnStateManager.updateState(ConnectionState.ERROR) }
+            } catch (e: Exception) {
+                isIntentionalReconnect = false
+                VpnStateManager.updateState(ConnectionState.ERROR)
+            }
         }
     }
 
-    fun dispatchVpnStop(context: Context) {
+    fun dispatchVpnStop(
+        context: Context,
+        isReconnect: Boolean = false,
+        targetSessionId: Long = -1L
+    ) {
         val appContext = context.applicationContext
         val intent = Intent(appContext, HybridVpnService::class.java).apply {
             action = "ACTION_STOP_VPN"
+            if (isReconnect) {
+                putExtra(HybridVpnService.EXTRA_IS_RECONNECT, true)
+            }
+            if (targetSessionId > 0L) {
+                putExtra(HybridVpnService.EXTRA_STOP_TARGET_SESSION_ID, targetSessionId)
+            }
         }
         try {
             appContext.startService(intent)
@@ -1161,6 +1322,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
      */
     fun cancelConnection(context: Context) {
         isIntentionalReconnect = false
+        serverSwitchJob?.cancel()
+        serverSwitchJob = null
+        clearLivePing()
         val current = VpnStateManager.connectionState.value
         if (current == ConnectionState.CANCELING || current == ConnectionState.DISCONNECTED) {
             android.util.Log.d("DashboardViewModel", "cancelConnection: already $current, ignoring re-entrant call")
@@ -1207,13 +1371,16 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
      */
     fun initiateDisconnect(context: Context = getApplication(), onActualStop: (Context) -> Unit = {}) {
         isIntentionalReconnect = false
+        serverSwitchJob?.cancel()
+        serverSwitchJob = null
+        clearLivePing()
         android.util.Log.d("DashboardViewModel", "initiateDisconnect via DisconnectCoordinator from ${VpnStateManager.connectionState.value}")
         ++ipLookupSessionId
         networkFetchJob?.cancel()
         postConnectCheckJob?.cancel()
         cancelJob?.cancel()
         stopUptime()
-        if (VpnStateManager.connectionState.value == ConnectionState.CONNECTING) {
+        if (VpnStateManager.connectionState.value.isConnectingState) {
             cancelConnection(context)
         } else {
             disconnectCoordinator.requestDisconnect()
@@ -1720,17 +1887,24 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun selectServer(profileId: Int, context: Context) {
         val currentState = connectionState.value
-        if (currentState.isConnectingState || currentState == ConnectionState.DISCONNECTING || currentState == ConnectionState.CANCELING) {
+        if (currentState.isConnectingState ||
+            currentState == ConnectionState.DISCONNECTING ||
+            currentState == ConnectionState.CANCELING ||
+            serverSwitchJob?.isActive == true
+        ) {
             return
         }
+        cancelAllBackgroundServerPings()
         _pendingRestoredProfile.value = null
-        viewModelScope.launch(Dispatchers.IO) {
+        serverSwitchJob = viewModelScope.launch(Dispatchers.IO) {
+            var shouldReconnect = false
+            var reconnectLaunchStarted = false
             try {
                 val isConnected = connectionState.value == ConnectionState.CONNECTED
                 val newProfile = dao.getProfileById(profileId) ?: return@launch
                 // Servers that failed their ping test (ping == -1) are unreachable —
                 // don't allow them to be selected for a connection.
-                if (newProfile?.ping == -1L) {
+                if (newProfile.ping == -1L) {
                     withContext(Dispatchers.Main) {
                         showToast("This server is unreachable right now\nPick another server or retest its ping.")
                     }
@@ -1738,28 +1912,70 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 val currentProfile = activeProfile.value
                 if (isConnected) {
-                    if (currentProfile?.protocol == newProfile?.protocol) {
-                        if (currentProfile?.id == newProfile.id) {
+                    val stopTargetSessionId = VpnStateManager.currentSessionId
+                    if (currentProfile?.protocol == newProfile.protocol) {
+                        if (currentProfile.id == newProfile.id) {
                             return@launch
                         }
-                        awaitTeardownAfterStop(timeoutMs = 3_000L) {
+                        shouldReconnect = true
+                        awaitTeardownAfterStop(
+                            timeoutMs = 4_500L,
+                            minSessionId = stopTargetSessionId
+                        ) {
                             withContext(Dispatchers.Main) {
+                                clearLivePing()
                                 isIntentionalReconnect = true
                                 VpnStateManager.stopEngine(context)
                                 VpnStateManager.updateState(ConnectionState.RECONNECTING)
-                                dispatchVpnStop(context)
+                                dispatchVpnStop(
+                                    context = context,
+                                    isReconnect = true,
+                                    targetSessionId = stopTargetSessionId
+                                )
                             }
                         }
+                        if (!isActive || !isIntentionalReconnect) {
+                            return@launch
+                        }
                     } else {
-                        awaitTeardownAfterStop(timeoutMs = 3_000L) {
+                        awaitTeardownAfterStop(
+                            timeoutMs = 4_500L,
+                            minSessionId = stopTargetSessionId
+                        ) {
                             withContext(Dispatchers.Main) { initiateDisconnect(context) { } }
                         }
                     }
                 }
                 activateProfileAndRemember(newProfile)
-                if (isConnected) withContext(Dispatchers.Main) { startVpn(context) }
+                if (isConnected) {
+                    reconnectLaunchStarted = true
+                    withContext(Dispatchers.Main) {
+                        startVpn(
+                            context = context,
+                            explicitProfile = newProfile,
+                            isReconnect = shouldReconnect
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                if (shouldReconnect && !reconnectLaunchStarted) {
+                    isIntentionalReconnect = false
+                    if (VpnStateManager.connectionState.value == ConnectionState.RECONNECTING) {
+                        dispatchVpnStop(context, isReconnect = false)
+                        VpnStateManager.updateState(ConnectionState.DISCONNECTED)
+                    }
+                }
+                throw ce
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { isIntentionalReconnect = false; VpnStateManager.updateState(ConnectionState.ERROR) }
+                withContext(Dispatchers.Main) {
+                    isIntentionalReconnect = false
+                    if (shouldReconnect && !reconnectLaunchStarted) {
+                        dispatchVpnStop(context, isReconnect = false)
+                        VpnStateManager.updateState(ConnectionState.DISCONNECTED)
+                    } else {
+                        VpnStateManager.updateState(ConnectionState.ERROR)
+                    }
+                }
             }
         }
     }
@@ -1830,7 +2046,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun stopV2rayPing(groupName: String = V2rayTabOrderResolver.SINGLE_LINKS_TAB) {
+    fun stopV2rayPing(
+        groupName: String = V2rayTabOrderResolver.SINGLE_LINKS_TAB,
+        emitToast: Boolean = true
+    ) {
         val previousJob = v2rayPingJobs.remove(groupName)
         val wasActive = previousJob?.isActive == true
         previousJob?.cancel()
@@ -1839,9 +2058,22 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         if (groupName == V2rayTabOrderResolver.SINGLE_LINKS_TAB) {
             _singleLinksPingProgress.value = null
         }
-        if (wasActive) {
+        if (wasActive && emitToast) {
             _subscriptionToast.tryEmit("Ping stopped")
         }
+    }
+
+    private fun cancelAllBackgroundServerPings(emitStoppedToast: Boolean = false) {
+        v2rayPingJobs.keys.toList().forEach { groupName ->
+            stopV2rayPing(groupName, emitToast = emitStoppedToast)
+        }
+        singleServerPingJobs.values.toList().forEach { it.cancel() }
+        singleServerPingJobs.clear()
+        wireGuardPingJob?.cancel()
+        wireGuardPingJob = null
+        _v2rayPingTabs.value = emptySet()
+        _singleLinksPingProgress.value = null
+        updateV2rayPingProgress { V2rayPingProgressState() }
     }
 
     /**
@@ -1887,7 +2119,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 for (target in targets) {
                     if (!isStillCurrent()) return@launch
                     ensureActive()
-                    dao.updateProfile(target.copy(ping = 0L))
+                    dao.updatePing(target.id, 0L)
                 }
 
                 // v2rayNG default concurrency when not configured
@@ -1910,7 +2142,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                                         -1L
                                     }
                                     if (!isStillCurrent()) return@withPermit
-                                    dao.updateProfile(profile.copy(ping = ping))
+                                    dao.updatePing(profile.id, ping)
                                     if (groupName == V2rayTabOrderResolver.SINGLE_LINKS_TAB && isStillCurrent()) {
                                         _singleLinksPingProgress.value = PingProgress(
                                             completedCounter.incrementAndGet(),
@@ -1975,19 +2207,28 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun testServerPing(profile: VpnProfile) {
         val isV2ray = profile.protocol == "v2rayNG"
+        singleServerPingJobs.remove(profile.id)?.cancel()
         if (isV2ray) {
             updateV2rayPingProgress { it.startSingle(profile.id) }
         }
-        viewModelScope.launch(Dispatchers.IO) {
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
             try {
                 val ping = measureProfileDelay(profile)
-                dao.updateProfile(profile.copy(ping = ping))
+                if (isActive) {
+                    dao.updatePing(profile.id, ping)
+                }
             } finally {
+                if (currentJob != null) {
+                    singleServerPingJobs.remove(profile.id, currentJob)
+                }
                 if (isV2ray) {
                     updateV2rayPingProgress { it.finishSingle(profile.id) }
                 }
             }
         }
+        singleServerPingJobs[profile.id] = job
+        job.start()
     }
 
     fun testSingleV2rayPing(profile: VpnProfile) = testServerPing(profile)
@@ -1995,23 +2236,40 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun testActiveServerPing() = testPing()
 
     fun testAllWireGuardPing() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val targets = allProfiles.value.filter { it.protocol == "WireGuard" }
-            if (targets.isEmpty()) return@launch
-            targets.forEach { dao.updateProfile(it.copy(ping = 0L)) }
-            val concurrency = 5
-            val semaphore = Semaphore(concurrency)
-            coroutineScope {
-                targets.map { profile ->
-                    async(Dispatchers.IO) {
-                        semaphore.withPermit {
-                            val ping = measureProfileDelay(profile)
-                            dao.updateProfile(profile.copy(ping = ping))
+        if (wireGuardPingJob?.isActive == true) return
+        val job = viewModelScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val currentJob = coroutineContext[Job]
+            try {
+                val targets = allProfiles.value.filter { it.protocol == "WireGuard" }
+                if (targets.isEmpty()) return@launch
+                for (target in targets) {
+                    ensureActive()
+                    dao.updatePing(target.id, 0L)
+                }
+                val concurrency = 5
+                val semaphore = Semaphore(concurrency)
+                coroutineScope {
+                    targets.map { profile ->
+                        async(Dispatchers.IO) {
+                            if (!isActive) return@async
+                            semaphore.withPermit {
+                                if (!isActive) return@withPermit
+                                val ping = measureProfileDelay(profile)
+                                if (isActive) {
+                                    dao.updatePing(profile.id, ping)
+                                }
+                            }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+            } finally {
+                if (wireGuardPingJob === currentJob) {
+                    wireGuardPingJob = null
+                }
             }
         }
+        wireGuardPingJob = job
+        job.start()
     }
 
     fun testAllServersPing(protocol: String = _selectedProtocol.value) {
@@ -2045,6 +2303,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun cancelSubscriptionUpdate() {
+        if (!subscriptionUpdateLock.get()) return
+        if (!subscriptionUpdateCancelled.compareAndSet(false, true)) return
+        val conn = activeSubscriptionConnection.getAndSet(null)
+        if (conn != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { conn.disconnect() }
+            }
+        }
+        subscriptionUpdateJob?.cancel()
+    }
+
     /**
      * Refreshes exactly one subscription group (the one matching [groupName]).
      * Only profiles in that group are deleted and re-inserted; other groups,
@@ -2067,6 +2337,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
+        subscriptionUpdateCancelled.set(false)
         val initialProfile = allProfiles.value.firstOrNull { it.username == groupName && it.protocol == "v2rayNG" }
         val initialDisplayName = SubscriptionUpdatePolicy.safeDisplayName(initialProfile?.subName, groupName)
 
@@ -2074,10 +2345,19 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             phase = SubscriptionUpdatePhase.UPDATING,
             targetGroupName = groupName,
             targetDisplayName = initialDisplayName,
-            detailText = "Syncing servers..."
+            detailText = "Syncing servers...",
+            canCancel = false
         )
 
-        viewModelScope.launch(Dispatchers.IO) {
+        subscriptionUpdateJob = viewModelScope.launch(Dispatchers.IO) {
+            val cancelRevealJob = launch {
+                delay(SubscriptionUpdatePolicy.CANCEL_BUTTON_DELAY_MS)
+                if (!subscriptionUpdateCancelled.get() &&
+                    _subscriptionUpdateState.value.phase == SubscriptionUpdatePhase.UPDATING
+                ) {
+                    _subscriptionUpdateState.update { it.copy(canCancel = true) }
+                }
+            }
             try {
                 val startNano = System.nanoTime()
                 var updatedCount = 0
@@ -2085,7 +2365,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 var resolvedDisplayName = initialDisplayName
 
                 try {
-                    stopV2rayPing(groupName)
+                    stopV2rayPing(groupName, emitToast = false)
 
                     val existingProfiles = allProfiles.value.filter { it.username == groupName && it.protocol == "v2rayNG" }
                     if (existingProfiles.isNotEmpty()) {
@@ -2098,6 +2378,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             val prevSavedProfile = existingProfiles.firstOrNull { it.id == prevSavedId }
                             val wasActive = prevSavedProfile?.isActive == true
 
+                            if (subscriptionUpdateCancelled.get() || !isActive) {
+                                throw CancellationException("User canceled subscription update")
+                            }
+
                             val connection = (URL(url).openConnection() as HttpURLConnection).apply {
                                 connectTimeout = SubscriptionUpdatePolicy.CONNECT_TIMEOUT_MS
                                 readTimeout = SubscriptionUpdatePolicy.READ_TIMEOUT_MS
@@ -2105,13 +2389,19 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                                 val ua = settingsRepository.getSubUserAgent().trim()
                                 if (ua.isNotEmpty()) setRequestProperty("User-Agent", ua)
                             }
+                            activeSubscriptionConnection.set(connection)
 
                             val (headerMeta, response) = try {
                                 val body = connection.inputStream.bufferedReader().use { it.readText() }
                                 val headers = SubscriptionParser.parseHeaders(connection.headerFields)
                                 headers to body
                             } finally {
-                                connection.disconnect()
+                                activeSubscriptionConnection.compareAndSet(connection, null)
+                                runCatching { connection.disconnect() }
+                            }
+
+                            if (subscriptionUpdateCancelled.get() || !isActive) {
+                                throw CancellationException("User canceled subscription update")
                             }
 
                             val effectiveSubName = preservedSubName.ifBlank { headerMeta?.profileTitle.orEmpty() }
@@ -2121,58 +2411,65 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             )
 
                             if (parsedItems.isNotEmpty()) {
-                                // Snapshot and persist current tab order BEFORE deleting/re-inserting rows
-                                // so the updated tab keeps its exact position despite new Room IDs.
-                                val currentProfiles = dao.getAllProfiles().firstOrNull() ?: allProfiles.value
-                                val currentSubKeys = currentProfiles
-                                    .filter { it.protocol == "v2rayNG" && it.username.startsWith("sub:") }
-                                    .map { it.username }
-                                    .distinct()
-                                val snappedOrder = V2rayTabOrderResolver.snapshotOrderBeforeMutation(
-                                    savedOrder = _v2rayTabOrder.value,
-                                    currentAvailableSubKeys = currentSubKeys
-                                )
-                                _v2rayTabOrder.value = snappedOrder
-                                settingsRepository.setV2rayTabOrder(snappedOrder)
-
-                                if (headerMeta != null) {
-                                    settingsRepository.saveSubscriptionMeta(url, headerMeta)
-                                    _subscriptionHeaderMetas.value = settingsRepository.getAllSubscriptionMeta()
+                                cancelRevealJob.cancel()
+                                _subscriptionUpdateState.update { it.copy(canCancel = false) }
+                                if (subscriptionUpdateCancelled.get() || !isActive) {
+                                    throw CancellationException("User canceled subscription update")
                                 }
-                                resolvedDisplayName = SubscriptionUpdatePolicy.safeDisplayName(effectiveSubName, groupName)
 
-                                // Deactivate the group first so a currently-active profile in
-                                // it (possible when another protocol is connected) isn't left
-                                // dangling after the delete. New rows are inserted below.
-                                existingProfiles.forEach { dao.deleteProfile(it) }
-
-                                parsedItems.forEachIndexed { index, item ->
-                                    val initialActive = if (prevSavedProfile != null) false else (index == 0)
-                                    dao.insertProfile(
-                                        VpnProfile(
-                                            name = item.name.trim(),
-                                            protocol = "v2rayNG",
-                                            serverAddress = item.serverAddress,
-                                            username = groupName.trim(),
-                                            password = url,
-                                            isActive = initialActive,
-                                            subName = effectiveSubName
-                                        )
+                                withContext(NonCancellable) {
+                                    // Snapshot and persist current tab order BEFORE deleting/re-inserting rows
+                                    // so the updated tab keeps its exact position despite new Room IDs.
+                                    val currentProfiles = dao.getAllProfiles().firstOrNull() ?: allProfiles.value
+                                    val currentSubKeys = currentProfiles
+                                        .filter { it.protocol == "v2rayNG" && it.username.startsWith("sub:") }
+                                        .map { it.username }
+                                        .distinct()
+                                    val snappedOrder = V2rayTabOrderResolver.snapshotOrderBeforeMutation(
+                                        savedOrder = _v2rayTabOrder.value,
+                                        currentAvailableSubKeys = currentSubKeys
                                     )
-                                }
+                                    _v2rayTabOrder.value = snappedOrder
+                                    settingsRepository.setV2rayTabOrder(snappedOrder)
 
-                                if (prevSavedProfile != null) {
-                                    val newProfiles = dao.getAllProfiles().firstOrNull()?.filter { it.username == groupName && it.protocol == "v2rayNG" } ?: emptyList()
-                                    val matched = newProfiles.firstOrNull { it.serverAddress == prevSavedProfile.serverAddress }
-                                        ?: newProfiles.firstOrNull { it.name == prevSavedProfile.name }
-                                    if (matched != null) {
-                                        settingsRepository.setLastServerId("v2rayNG", matched.id)
-                                        if (wasActive && !ConnectionLockGuard.isLocked(connectionState.value)) {
-                                            dao.deactivateAll()
-                                            dao.setActiveProfile(matched.id)
+                                    if (headerMeta != null) {
+                                        settingsRepository.saveSubscriptionMeta(url, headerMeta)
+                                        _subscriptionHeaderMetas.value = settingsRepository.getAllSubscriptionMeta()
+                                    }
+                                    resolvedDisplayName = SubscriptionUpdatePolicy.safeDisplayName(effectiveSubName, groupName)
+
+                                    // Deactivate the group first so a currently-active profile in
+                                    // it (possible when another protocol is connected) isn't left
+                                    // dangling after the delete. New rows are inserted below.
+                                    existingProfiles.forEach { dao.deleteProfile(it) }
+
+                                    parsedItems.forEachIndexed { index, item ->
+                                        val initialActive = if (prevSavedProfile != null) false else (index == 0)
+                                        dao.insertProfile(
+                                            VpnProfile(
+                                                name = item.name.trim(),
+                                                protocol = "v2rayNG",
+                                                serverAddress = item.serverAddress,
+                                                username = groupName.trim(),
+                                                password = url,
+                                                isActive = initialActive,
+                                                subName = effectiveSubName
+                                            )
+                                        )
+                                    }
+
+                                    if (prevSavedProfile != null) {
+                                        val newProfiles = dao.getAllProfiles().firstOrNull()?.filter { it.username == groupName && it.protocol == "v2rayNG" } ?: emptyList()
+                                        val matched = newProfiles.firstOrNull { it.serverAddress == prevSavedProfile.serverAddress }
+                                            ?: newProfiles.firstOrNull { it.name == prevSavedProfile.name }
+                                        if (matched != null) {
+                                            settingsRepository.setLastServerId("v2rayNG", matched.id)
+                                            if (wasActive && !ConnectionLockGuard.isLocked(connectionState.value)) {
+                                                dao.setExclusiveActiveProfile(matched.id)
+                                            }
+                                        } else {
+                                            settingsRepository.clearLastServerId("v2rayNG")
                                         }
-                                    } else {
-                                        settingsRepository.clearLastServerId("v2rayNG")
                                     }
                                 }
 
@@ -2183,11 +2480,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    if (subscriptionUpdateCancelled.get()) {
+                        throw CancellationException("User canceled subscription update")
+                    }
                     android.util.Log.e(
                         "DashboardViewModel",
                         LogRedactor.redact("Subscription update failed for $resolvedDisplayName: ${e.javaClass.simpleName}")
                     )
                     succeeded = false
+                } finally {
+                    cancelRevealJob.cancel()
+                }
+
+                if (subscriptionUpdateCancelled.get() || !isActive) {
+                    throw CancellationException("User canceled subscription update")
                 }
 
                 val elapsedMs = (System.nanoTime() - startNano) / 1_000_000L
@@ -2196,13 +2502,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     delay(waitMs)
                 }
 
+                _subscriptionUpdateState.update { it.copy(canCancel = false) }
                 if (succeeded) {
                     val countDetail = if (updatedCount == 1) "1 server synced" else "$updatedCount servers synced"
                     _subscriptionUpdateState.value = SubscriptionUpdateState(
                         phase = SubscriptionUpdatePhase.SUCCESS,
                         targetGroupName = groupName,
                         targetDisplayName = resolvedDisplayName,
-                        detailText = countDetail
+                        detailText = countDetail,
+                        canCancel = false
                     )
                     delay(SubscriptionUpdatePolicy.SUCCESS_DISPLAY_MS)
                 } else {
@@ -2210,15 +2518,27 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         phase = SubscriptionUpdatePhase.FAILED,
                         targetGroupName = groupName,
                         targetDisplayName = resolvedDisplayName,
-                        detailText = "Could not refresh subscription"
+                        detailText = "Could not refresh subscription",
+                        canCancel = false
                     )
                     delay(SubscriptionUpdatePolicy.FAILURE_DISPLAY_MS)
                 }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
+            } catch (ce: CancellationException) {
+                if (subscriptionUpdateCancelled.get()) {
+                    _subscriptionToast.tryEmit("Subscription update canceled")
+                }
+                throw ce
+            } catch (_: Exception) {
             } finally {
+                cancelRevealJob.cancel()
+                val leftover = activeSubscriptionConnection.getAndSet(null)
+                if (leftover != null) {
+                    runCatching { leftover.disconnect() }
+                }
                 withContext(NonCancellable) {
                     _subscriptionUpdateState.value = SubscriptionUpdateState()
+                    subscriptionUpdateCancelled.set(false)
+                    subscriptionUpdateJob = null
                     subscriptionUpdateLock.set(false)
                 }
             }
@@ -2351,6 +2671,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         super.onCleared()
+        onLogViewerClosed()
+        stopUptime()
         offlineRecoveryJob?.cancel()
         offlineRecoveryJob = null
         offlineNetworkCallback?.let { cb ->
@@ -2361,8 +2683,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
         offlineNetworkCallback = null
         disconnectCoordinator.cancel()
-        v2rayPingJobs.values.forEach { it.cancel() }
-        v2rayPingJobs.clear()
-        updateV2rayPingProgress { V2rayPingProgressState() }
+        clearLivePing()
+        cancelAllBackgroundServerPings()
+        cancelSubscriptionUpdate()
+        serverSwitchJob?.cancel()
+        serverSwitchJob = null
     }
 }

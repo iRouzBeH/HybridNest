@@ -388,6 +388,15 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
     }
     LOGI("Cookie obtained successfully");
 
+    if (state->dpd_timeout > 0) {
+        LOGI("Configuring OpenConnect DPD interval: %d seconds", state->dpd_timeout);
+        openconnect_set_dpd(vpninfo, state->dpd_timeout);
+    }
+    if (!state->enable_dtls) {
+        LOGI("DTLS disabled by user settings; calling openconnect_disable_dtls() before CSTP");
+        openconnect_disable_dtls(vpninfo);
+    }
+
     LOGI("Establishing CSTP connection...");
     if (openconnect_make_cstp_connection(vpninfo)) {
         if (is_stop_requested(state)) {
@@ -406,7 +415,7 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
 
     // Attempt DTLS
     if (state->enable_dtls) {
-        LOGI("Attempting DTLS setup (dpd=60)...");
+        LOGI("Attempting DTLS setup (dtls_attempt_period=60)...");
         openconnect_setup_dtls(vpninfo, 60);
     } else {
         LOGI("DTLS disabled by user settings; skipping DTLS setup");
@@ -512,10 +521,10 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
     }
 
     update_kotlin_state(env, 2, session_id); // CONNECTED
-    LOGI("Entering OpenConnect main loop...");
+    LOGI("Entering OpenConnect main loop (dpd=%d, reconnect_timeout=300, reconnect_interval=10)...", state->dpd_timeout);
     {
         if (!is_stop_requested(state)) {
-            int ret = openconnect_mainloop(vpninfo, state->dpd_timeout, 10);
+            int ret = openconnect_mainloop(vpninfo, 300, 10);
             if (is_stop_requested(state)) {
                 // Intentional disconnect/cancel: Kotlin's stopAllEngines owns the
                 // DISCONNECTING/CANCELING -> DISCONNECTED transition and its timing.

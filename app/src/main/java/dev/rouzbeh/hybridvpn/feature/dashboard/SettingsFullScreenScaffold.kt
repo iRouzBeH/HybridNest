@@ -49,6 +49,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
@@ -357,14 +358,16 @@ fun SettingsToggleRow(
     description: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    accentColor: Color = PrimaryCyan
+    accentColor: Color = PrimaryCyan,
+    enabled: Boolean = true
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.55f)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.03f))
-            .clickable { onCheckedChange(!checked) }
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -393,6 +396,7 @@ fun SettingsToggleRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = accentColor,
                 checkedTrackColor = accentColor.copy(alpha = 0.35f),
@@ -416,7 +420,9 @@ fun SettingsTextFieldWithPresets(
     caption: String? = null,
     presets: List<Pair<String, String>> = emptyList(),
     keyboardType: KeyboardType = KeyboardType.Text,
-    accentColor: Color = PrimaryCyan
+    accentColor: Color = PrimaryCyan,
+    enabled: Boolean = true,
+    errorText: String? = null
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -425,10 +431,12 @@ fun SettingsTextFieldWithPresets(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
+            enabled = enabled,
+            isError = errorText != null,
             label = {
                 Text(
                     text = label,
-                    color = Color(0xFF94A3B8),
+                    color = if (errorText != null) Color(0xFFFCA5A5) else Color(0xFF94A3B8),
                     fontFamily = SoraFamily,
                     fontSize = 12.sp
                 )
@@ -436,11 +444,16 @@ fun SettingsTextFieldWithPresets(
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = accentColor,
                 unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
+                errorBorderColor = Color(0xFFEF4444),
+                disabledBorderColor = Color.White.copy(alpha = 0.08f),
                 focusedTextColor = Color.White,
                 unfocusedTextColor = Color.White,
+                disabledTextColor = Color.White.copy(alpha = 0.65f),
+                disabledLabelColor = Color(0xFF94A3B8).copy(alpha = 0.7f),
                 cursorColor = accentColor,
                 focusedContainerColor = Color.White.copy(alpha = 0.02f),
-                unfocusedContainerColor = Color.Transparent
+                unfocusedContainerColor = Color.Transparent,
+                disabledContainerColor = Color.White.copy(alpha = 0.01f)
             ),
             textStyle = TextStyle(
                 fontFamily = SoraFamily,
@@ -453,6 +466,16 @@ fun SettingsTextFieldWithPresets(
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = keyboardType)
         )
+
+        if (errorText != null) {
+            Text(
+                text = errorText,
+                color = Color(0xFFFCA5A5),
+                fontSize = 11.sp,
+                fontFamily = SoraFamily,
+                modifier = Modifier.padding(start = 4.dp)
+            )
+        }
 
         if (caption != null) {
             Text(
@@ -468,6 +491,7 @@ fun SettingsTextFieldWithPresets(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .alpha(if (enabled) 1f else 0.55f)
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -486,7 +510,7 @@ fun SettingsTextFieldWithPresets(
                                 color = if (isSelected) accentColor else Color.White.copy(alpha = 0.08f),
                                 shape = RoundedCornerShape(10.dp)
                             )
-                            .clickable { onValueChange(chipValue) }
+                            .clickable(enabled = enabled) { onValueChange(chipValue) }
                             .padding(horizontal = 12.dp, vertical = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -514,6 +538,7 @@ fun SettingsActionFooter(
     onSave: () -> Unit,
     accentColor: Color = PrimaryCyan,
     saveLabel: String = "Save Changes",
+    enabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -523,22 +548,29 @@ fun SettingsActionFooter(
     ) {
         OutlinedButton(
             onClick = onReset,
+            enabled = enabled,
             shape = RoundedCornerShape(12.dp),
             colors = ButtonDefaults.outlinedButtonColors(
                 contentColor = Color(0xFF94A3B8)
             ),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+            border = BorderStroke(1.dp, Color.White.copy(alpha = if (enabled) 0.12f else 0.06f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
         ) {
-            Text(
+            FitSingleLineText(
                 text = "Reset",
-                fontFamily = SoraFamily,
-                fontSize = 13.sp,
+                maxFontSize = 13.sp,
+                minFontSize = 10.5.sp,
                 fontWeight = FontWeight.Medium
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Spacer(modifier = Modifier.width(8.dp))
+
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Button(
                 onClick = onCancel,
                 colors = ButtonDefaults.buttonColors(
@@ -546,29 +578,35 @@ fun SettingsActionFooter(
                 ),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
             ) {
-                Text(
+                FitSingleLineText(
                     text = "Cancel",
                     color = Color.White,
-                    fontSize = 13.sp,
-                    fontFamily = SoraFamily,
+                    maxFontSize = 13.sp,
+                    minFontSize = 10.5.sp,
                     fontWeight = FontWeight.Medium
                 )
             }
 
             Button(
                 onClick = onSave,
-                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                enabled = enabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accentColor,
+                    disabledContainerColor = accentColor.copy(alpha = 0.25f),
+                    disabledContentColor = BackgroundDark.copy(alpha = 0.55f)
+                ),
                 shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                modifier = Modifier.weight(1f, fill = false)
             ) {
-                Text(
+                FitSingleLineText(
                     text = saveLabel,
                     color = BackgroundDark,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = SoraFamily
+                    maxFontSize = 13.sp,
+                    minFontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
@@ -697,13 +735,13 @@ fun SettingsUnsavedChangesDialog(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(44.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Cancel",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
                             }
 
@@ -718,14 +756,14 @@ fun SettingsUnsavedChangesDialog(
                                 modifier = Modifier
                                     .weight(1.1f)
                                     .height(44.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Discard",
                                     color = Color(0xFFFCA5A5),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
 
@@ -736,14 +774,14 @@ fun SettingsUnsavedChangesDialog(
                                 modifier = Modifier
                                     .weight(1.1f)
                                     .height(44.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
                             ) {
-                                Text(
+                                FitSingleLineText(
                                     text = "Save",
                                     color = BackgroundDark,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = SoraFamily
+                                    maxFontSize = 13.sp,
+                                    minFontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
                             }
                         }

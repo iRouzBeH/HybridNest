@@ -1,8 +1,0 @@
-blank_issues_enabled: false
-contact_links:
-  - name: Download the latest release
-    url: https://github.com/iRouzBeH/HybridNest/releases/latest
-    about: Make sure you are on the newest HybridNest version before reporting a bug.
-  - name: Read the README (features, security notes & build guide)
-    url: https://github.com/iRouzBeH/HybridNest#readme
-    about: Supported engines, known trade-offs, and build-from-source instructions.
