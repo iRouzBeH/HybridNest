@@ -57,19 +57,23 @@ object LogRedactor {
 
     /**
      * Master switch for strict producer-side redaction.
-     * When disabled, lines are passed through verbatim.
+     * Private profile URLs and subscription group URLs are masked in either mode.
      */
     @JvmField
     @Volatile
     var strictRedactionEnabled: Boolean = true
+
+    private val privateProfileUri =
+        Regex("""(?:sub:https?://|\b(?:vless|vmess|trojan|ss|ssr|hysteria2|hy2|tuic|v2ray|wireguard)://)[^\s"<>]+""", RegexOption.IGNORE_CASE)
 
     /**
      * Redacts a single log line. Idempotent: already-redacted lines pass through
      * unchanged, so double-redaction cannot corrupt output.
      */
     fun redact(line: String): String {
-        if (!strictRedactionEnabled || line.isEmpty()) return line
-        var out = line
+        if (line.isEmpty()) return line
+        var out = privateProfileUri.replace(line, REDACTED)
+        if (!strictRedactionEnabled) return out
 
         // 1. Secret-bearing headers: "Name: value" -> "Name: <redacted>".
         for (header in SECRET_HEADERS) {
@@ -81,12 +85,9 @@ object LogRedactor {
             "${it.groupValues[1]}=$REDACTED"
         }
 
-        // 3. Credential-bearing URLs: scheme://user:password@host or wireguard://privatekey@endpoint
+        // 3. Credential-bearing URLs: scheme://user:password@host
         out = out.replaceRegex(Regex("(https?://)([^/\\s:]+):([^/\\s@]+)@", RegexOption.IGNORE_CASE)) {
             "${it.groupValues[1]}${it.groupValues[2]}:$REDACTED@"
-        }
-        out = out.replaceRegex(Regex("(wireguard://)([^@\\s]+)@", RegexOption.IGNORE_CASE)) {
-            "${it.groupValues[1]}$REDACTED@"
         }
 
         // 4. password=<value>, presharedkey=<value>, secretKey=<value> form/query parameters.

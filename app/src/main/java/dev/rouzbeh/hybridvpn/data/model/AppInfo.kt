@@ -1,11 +1,13 @@
 package dev.rouzbeh.hybridvpn.data.model
 
-import android.graphics.drawable.Drawable
+import androidx.compose.runtime.Immutable
+import java.util.Locale
 
+@Immutable
 data class AppInfo(
     val appName: String,
     val packageName: String,
-    val icon: Drawable,
     val isSystemApp: Boolean,
-    val isSelected: Boolean = false
+    val normalizedName: String = appName.lowercase(Locale.ROOT),
+    val normalizedPackage: String = packageName.lowercase(Locale.ROOT)
 )

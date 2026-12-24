@@ -23,9 +23,9 @@
 
 | Protocol | Engine | Transports & Features | Per-Protocol Tuning |
 |:---|:---|:---|:---|
-| **AnyConnect (OpenConnect)** | Native `libopenconnect.so` + `libstoken.so` (C++ JNI) | SSL/TLS `CSTP` + toggleable UDP `DTLS`, XML form auth, `protect()`ed sockets | Configurable MTU (`1280–1500`) & DPD (`30–600 s`) |
-| **WireGuard** | Xray-core user-space gVisor netstack (`noKernelTun`) | Rootless UDP tunnel, `.conf` / `.zip` / QR / `wireguard://` import, RFC 7748 X25519 keygen | DNS bootstrap pinning, MTU / KeepAlive overrides, tunnel DNS wiring, `.ir` bypass |
-| **v2rayNG (Xray-core)** | `libv2ray.aar` (Go Xray-core) | VLESS, VMess, Trojan, Reality (TCP, WS, gRPC, HTTPUpgrade, XHTTP, mKCP) & `CUSTOM` JSON | Editable domain bypass (`.ir` default), configurable remote/domestic DNS (`8.8.8.8`), QUIC sniffing, UDP/443 reject, optional MUX |
+| **AnyConnect (OpenConnect)** | Native `libopenconnect.so` (OpenConnect `9.21`, GnuTLS `3.8.14`) + `libstoken.so` `0.93` (C++ JNI) | SSL/TLS `CSTP` + toggleable UDP `DTLS`, Android platform X.509 certificate chain & hostname verification, XML form auth, `protect()`ed sockets | Configurable MTU (`1280–1500`) & DPD (`30–600 s`) |
+| **WireGuard** | Xray-core `26.11.9` user-space WireGuard Go (`noKernelTun`) | Rootless UDP tunnel, `.conf` / `.zip` / QR / `wireguard://` import, RFC 7748 X25519 keygen | DNS bootstrap pinning, MTU / KeepAlive overrides, tunnel DNS wiring, `.ir` bypass |
+| **v2rayNG (Xray-core)** | `libv2ray.aar` (`AndroidLibXrayLite v26.12.11`, Xray-core `26.11.9`, Go `1.27.5`) | VLESS, VMess, Trojan, Reality (TCP, WS, gRPC, HTTPUpgrade, XHTTP, mKCP) & `CUSTOM` JSON | Editable domain bypass (`.ir` default), configurable remote/domestic DNS (`8.8.8.8`), QUIC sniffing, UDP/443 reject, optional MUX |
 
 </details>
 
@@ -33,9 +33,9 @@
 <summary><strong>Highlights</strong></summary>
 
 - **Unified `VpnService` & Kill Switch:** Single connection state machine with monotonic session IDs, smooth server switching (`Reconnecting`), and an in-session Kill Switch that holds the TUN interface on network loss and auto-reconnects when connectivity returns.
-- **Fail-Closed Per-App & Domain Routing:** *Allow* / *Bypass* split tunneling that never silently widens policy ([`docs/PER_APP_CONTRACT.md`](docs/PER_APP_CONTRACT.md)), paired with editable domain bypass (`.ir` default) for Xray and WireGuard tunnels.
-- **Flexible Config & Subscription Management:** Import via URI, on-device ML Kit QR scanner, `.conf` / `.zip`, subscription URLs (`Subscription-Userinfo`, `Profile-Title`, cancelable 5-second updates), `CUSTOM` Xray JSON, and clipboard JSON backup/restore.
-- **Live Logs, Latency & Diagnostics:** On-demand Log Viewer with redacted logs (`LogRedactor` + unconditional native C++ redaction), real-delay ping with cancel/retry support, multi-provider GeoIP exit-IP detection, and proxied connectivity diagnostics.
+- **Fail-Closed Per-App & Domain Routing:** *Allow* / *Bypass* split tunneling with persistent Split Tunneling profiles, draft validation, and contextual header saving that never silently widens policy ([`docs/PER_APP_CONTRACT.md`](docs/PER_APP_CONTRACT.md)), paired with editable domain bypass (`.ir` default) for Xray and WireGuard tunnels.
+- **Flexible Config & Subscription Management:** Import via URI, on-device ML Kit QR scanner, `.conf` / `.zip`, subscription URLs (`Subscription-Userinfo`, `Profile-Title`, cancelable 5-second updates), dedicated Subscription Management dialog (atomic group refresh, draft-on-save tab reordering), confirmed transactional failed-config cleanup, `CUSTOM` Xray JSON, and clipboard JSON backup/restore.
+- **Live Logs, Latency & Diagnostics:** On-demand Log Viewer with redacted logs (`LogRedactor` + unconditional native C++ redaction), real-delay ping with failed-only retesting, bounded batch probing, and cancel/retry support, HTTPS-only multi-provider IPv4-preferred exit-IP/GeoIP verification, and proxied connectivity diagnostics.
 - **Battery-First Engineering:** 0-FPS idle Compose rendering, screen-off paused notifications and traffic polling, Log Viewer-scoped `logcat`, and 16 KB page-aligned native libraries.
 - **Opt-In LAN / Hotspot Proxy Relay:** Share Xray-powered tunnels (`v2rayNG` / `WireGuard`) over local SOCKS5 (`10808`) and HTTP (`10809`) without root (off by default).
 
@@ -50,7 +50,9 @@ Download signed APKs from the **[Latest GitHub Release](https://github.com/iRouz
 |:---|:---|
 | `arm64-v8a` | **Recommended** — modern 64-bit ARM devices (smallest download) |
 | `armeabi-v7a` | Older 32-bit ARM phones, tablets, and TV boxes |
-| `universal` | Contains both `arm64-v8a` and `armeabi-v7a` |
+| `x86_64` | 64-bit Intel/AMD Android devices and emulators |
+| `x86` | Older 32-bit Intel Android devices |
+| `universal` | Contains all four ABIs (`arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86`) |
 
 Verify downloaded APKs against the release `SHA256SUMS.txt`: `sha256sum -c SHA256SUMS.txt --ignore-missing`.
 
@@ -60,13 +62,13 @@ Verify downloaded APKs against the release `SHA256SUMS.txt`: `sha256sum -c SHA25
 <summary><strong>Security & Privacy</strong></summary>
 
 - **Protections:**
-  - Zero analytics, telemetry, or ad SDKs (only Google dependency is on-device ML Kit Barcode Scanning `17.2.0` for QR import); GitHub Releases update checks run only on tap.
+  - Zero analytics, telemetry, or ad SDKs (only Google dependency is on-device ML Kit Barcode Scanning `17.3.0` for QR import); GitHub Releases update checks run only on tap.
+  - AnyConnect/GnuTLS validates server certificate chains, validity dates, and hostnames against Android's default X.509 trust store and rejects invalid certificates.
   - `android:allowBackup="false"` with explicit `backup_rules.xml` & `data_extraction_rules.xml` exclusions for the Room DB (`cybernest_database`) and SharedPreferences; fail-closed per-app routing.
-  - Producer-side Kotlin `LogRedactor` (enabled by default, toggleable) plus unconditional native C++ `redact_secrets_in_place`; clipboard export warns first and sets `ClipDescription.EXTRA_IS_SENSITIVE` on Android 13+.
+  - Minimized configuration persistence (no plaintext runtime Xray config written to disk), producer-side Kotlin `LogRedactor` (enabled by default, toggleable) plus unconditional native C++ `redact_secrets_in_place`; clipboard exports and subscription URL copies warn where applicable and set `android.content.extra.IS_SENSITIVE` (`EXTRA_IS_SENSITIVE` preview hiding on Android 13+).
 - **Transparent trade-offs:**
   - Local profiles and credentials are stored **unencrypted** in Room and SharedPreferences inside Android private app storage (no SQLCipher or `EncryptedSharedPreferences`).
-  - `android:usesCleartextTraffic="true"` is enabled for plain-HTTP subscription URLs, optional HTTP ping probes (default ping URL is `https://www.google.com/generate_204`), and fallback GeoIP (`http://ip-api.com`).
-  - OpenConnect currently auto-accepts peer TLS certificates (`on_validate_peer_cert` returns `0`) and does not protect against MITM on the AnyConnect control channel.
+  - `android:usesCleartextTraffic="true"` is enabled for plain-HTTP subscription URLs and optional HTTP ping probes (default ping URL is `https://www.google.com/generate_204`).
   - Optional LAN / Hotspot proxy relay is off by default and binds unauthenticated `0.0.0.0:10808` / `10809` when enabled.
 
 </details>
@@ -90,6 +92,8 @@ export JAVA_HOME="/opt/android-studio/jbr"   # if java is not on PATH
 ./gradlew testDebugUnitTest                  # run JVM unit tests
 ./gradlew assembleDebug                      # build debug APK
 ```
+
+See [`tools/release/README.md`](tools/release/README.md) for release signing and verification, and [`tools/native/THIRD_PARTY.md`](tools/native/THIRD_PARTY.md) for reproducible native/Xray builds and third-party notices.
 
 </details>
 

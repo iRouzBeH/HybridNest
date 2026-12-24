@@ -1,0 +1,50 @@
+{
+  "android_lib_xray_lite": {
+    "tag": "v26.12.11",
+    "commit": "2588aa7d8eb8879a05ba98f263d13faf4facdaf1",
+    "archive_name": "androidlibxraylite-2588aa7.tar.gz",
+    "url": "https://codeload.github.com/2dust/AndroidLibXrayLite/tar.gz/2588aa7d8eb8879a05ba98f263d13faf4facdaf1",
+    "sha256": "bd521a2a762a9d69a1257328c1c16b45594b2fa483ad64e678c6ae1ddbc8d638",
+    "source_dir": "AndroidLibXrayLite-2588aa7d8eb8879a05ba98f263d13faf4facdaf1"
+  },
+  "go_toolchains": {
+    "1.27.5": {
+      "arch": "linux-amd64",
+      "archive_name": "go1.27.5.linux-amd64.tar.gz",
+      "url": "https://go.dev/dl/go1.27.5.linux-amd64.tar.gz",
+      "sha256": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+    },
+    "1.27.4": {
+      "arch": "linux-amd64",
+      "archive_name": "go1.27.4.linux-amd64.tar.gz",
+      "url": "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz",
+      "sha256": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+    }
+  },
+  "gomobile": {
+    "module": "golang.org/x/mobile",
+    "version": "v0.0.0-20261117202452-47699113848a",
+    "tools": [
+      "golang.org/x/mobile/cmd/gobind",
+      "golang.org/x/mobile/cmd/gomobile"
+    ]
+  },
+  "expected_modules": {
+    "github.com/xtls/xray-core": "v1.260327.1-0.20261109052709-676eaf66f8f0",
+    "golang.zx2c4.com/wireguard": "v0.0.0-20261024220952-b3bc704ef0ee"
+  },
+  "build": {
+    "target": "android",
+    "android_api": 24,
+    "ndk_version": "26.3.11579264",
+    "upstream_ndk_version": "29.0.14206865",
+    "go_ldflags": "-s -w -buildid= -checklinkname=0",
+    "cgo_ldflags_16k": "-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384",
+    "abis": [
+      "armeabi-v7a",
+      "arm64-v8a",
+      "x86",
+      "x86_64"
+    ]
+  }
+}

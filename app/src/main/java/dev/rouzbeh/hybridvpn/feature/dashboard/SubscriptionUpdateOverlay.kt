@@ -1,5 +1,10 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import dev.rouzbeh.hybridvpn.core.designsystem.rememberReducedMotionEnabled
+import dev.rouzbeh.hybridvpn.core.designsystem.SoraFamily
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -140,7 +145,11 @@ fun SubscriptionUpdateOverlay(
                         verticalArrangement = Arrangement.Center
                     ) {
                         // Orbital Animation Canvas (108.dp)
-                        OrbitalAnimationContainer(phase = state.phase)
+                        if (rememberReducedMotionEnabled() && state.phase == SubscriptionUpdatePhase.UPDATING) {
+                            Text("Updating…", color = PrimaryCyan, fontFamily = SoraFamily)
+                        } else {
+                            OrbitalAnimationContainer(phase = state.phase)
+                        }
 
                         Spacer(modifier = Modifier.height(16.dp))
 
@@ -173,6 +182,7 @@ fun SubscriptionUpdateOverlay(
                         }
                         Text(
                             text = titleText,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             color = Color.White,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
@@ -196,7 +206,7 @@ fun SubscriptionUpdateOverlay(
                         Spacer(modifier = Modifier.height(18.dp))
 
                         // Bottom Animated Accent Track
-                        BottomAccentTrack(phase = state.phase)
+                        if (!rememberReducedMotionEnabled()) BottomAccentTrack(phase = state.phase)
 
                         AnimatedVisibility(
                             visible = state.canCancel && onCancel != null,

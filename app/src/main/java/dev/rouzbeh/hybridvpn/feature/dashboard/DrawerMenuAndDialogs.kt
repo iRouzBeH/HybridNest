@@ -1,13 +1,11 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
+import dev.rouzbeh.hybridvpn.core.designsystem.hybridTactileClickable
 import android.content.ClipData
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
-import android.os.PersistableBundle
 import android.provider.Settings
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -112,10 +110,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rouzbeh.hybridvpn.R
 import dev.rouzbeh.hybridvpn.core.designsystem.BackgroundDark
 import dev.rouzbeh.hybridvpn.core.designsystem.BorderGlass
 import dev.rouzbeh.hybridvpn.core.designsystem.PrimaryCyan
+import dev.rouzbeh.hybridvpn.core.designsystem.SoraFamily
 import dev.rouzbeh.hybridvpn.core.designsystem.SurfaceDark
 import dev.rouzbeh.hybridvpn.core.designsystem.SurfaceGlass
 import dev.rouzbeh.hybridvpn.core.designsystem.SurfaceMenu
@@ -155,22 +156,7 @@ fun HybridNestDrawerContent(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val installedVersionName = remember(context) {
-        try {
-            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    context.packageName,
-                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
-            packageInfo.versionName?.takeIf { it.isNotBlank() } ?: "1.3"
-        } catch (_: Exception) {
-            "1.3"
-        }
-    }
+    val build = remember(context) { readBuildDiagnostics(context) }
 
     Column(
         modifier = modifier
@@ -213,7 +199,7 @@ fun HybridNestDrawerContent(
                     fontFamily = SoraFamily
                 )
                 Text(
-                    text = "v$installedVersionName • Multi-Engine Core",
+                    text = "${build.versionLabel} • Multi-Engine Core",
                     color = TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = SoraFamily
@@ -549,14 +535,6 @@ fun AnyConnectSettingsFullScreen(
     }
 }
 
-@Composable
-fun AnyConnectSettingsDialog(
-    onDismiss: () -> Unit,
-    viewModel: DashboardViewModel,
-    connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    onShowConnectionWarning: (String) -> Unit = {}
-) = AnyConnectSettingsFullScreen(onDismiss, viewModel, connectionState, onShowConnectionWarning)
-
 // =========================================================================
 // 2. WIREGUARD SETTINGS FULL-SCREEN
 // =========================================================================
@@ -653,7 +631,7 @@ fun WireGuardSettingsFullScreen(
 
     SettingsFullScreenScaffold(
         title = "WireGuard Settings",
-        subtitle = "User-space gVisor outbound overrides",
+        subtitle = "Userspace WireGuard outbound overrides",
         iconRes = R.drawable.ic_wireguard,
         onBack = handleExitRequest,
         toastMessage = localToastMessage,
@@ -776,14 +754,6 @@ fun WireGuardSettingsFullScreen(
         )
     }
 }
-
-@Composable
-fun WireGuardSettingsDialog(
-    onDismiss: () -> Unit,
-    viewModel: DashboardViewModel,
-    connectionState: ConnectionState = ConnectionState.DISCONNECTED,
-    onShowConnectionWarning: (String) -> Unit = {}
-) = WireGuardSettingsFullScreen(onDismiss, viewModel, connectionState, onShowConnectionWarning)
 
 // =========================================================================
 // 3. V2RAYNG (XRAY) SETTINGS FULL-SCREEN
@@ -2030,11 +2000,7 @@ fun FeaturesFullScreen(
                 viewModel.exportAllProfilesToJson { json ->
                     val systemClipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                     val clipData = ClipData.newPlainText("HybridNest Backup", json)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        clipData.description.extras = PersistableBundle().apply {
-                            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                        }
-                    }
+                    clipData.markSensitive()
                     systemClipboard.setPrimaryClip(clipData)
                 }
             }
@@ -2074,44 +2040,23 @@ fun CheckForUpdateFullScreen(
     var checkResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
     val context = LocalContext.current
 
-    val (versionName, versionCode) = remember(context) {
-        try {
-            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    context.packageName,
-                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
-            val vName = packageInfo.versionName ?: "1.0"
-            val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                packageInfo.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                packageInfo.versionCode.toLong()
-            }
-            Pair(vName, vCode)
-        } catch (_: Exception) {
-            Pair("1.0", 1L)
-        }
-    }
+    val build = remember(context) { readBuildDiagnostics(context) }
 
+    val serviceConnectionState by VpnStateManager.connectionState.collectAsStateWithLifecycle()
+    val detailedState by VpnStateManager.detailedConnectionStateFlow.collectAsStateWithLifecycle()
+    val activeProfile = viewModel?.activeProfile?.collectAsStateWithLifecycle()
     val isConnected = connectionState == ConnectionState.CONNECTED ||
-        VpnStateManager.connectionState.value == ConnectionState.CONNECTED
-    val detailedState = VpnStateManager.detailedConnectionStateFlow.value
+        serviceConnectionState == ConnectionState.CONNECTED
     val detailedProto = (detailedState as? DetailedState.Connected)?.activeProtocol
-    val activeProfileProto = viewModel?.activeProfile?.value?.protocol
+    val activeProfileProto = activeProfile?.value?.protocol
     val isXray = isConnected && (detailedProto == VpnProtocol.V2rayNG || detailedProto == VpnProtocol.WireGuard ||
         activeProfileProto == "v2rayNG" || activeProfileProto == "WireGuard")
 
     LaunchedEffect(checkTrigger) {
         isChecking = true
-        checkResult = GitHubUpdateChecker.fetchLatestRelease(
-            installedVersion = versionName,
-            useLocalXrayProxy = isXray
-        )
+        checkResult = build.versionName?.let { installedVersion ->
+            GitHubUpdateChecker.fetchLatestRelease(installedVersion, useLocalXrayProxy = isXray)
+        } ?: UpdateCheckResult.Error("Installed version unavailable. Open GitHub Releases to check manually.")
         isChecking = false
     }
 
@@ -2119,7 +2064,7 @@ fun CheckForUpdateFullScreen(
         { rawUrl ->
             val safeUrl = GitHubUpdateChecker.sanitizeReleaseUrl(rawUrl)
             runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+                val intent = Intent(Intent.ACTION_VIEW, safeUrl.toUri()).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
@@ -2232,7 +2177,7 @@ fun CheckForUpdateFullScreen(
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                     ) {
                         Text(
-                            text = "Installed: v$versionName (Build $versionCode)",
+                            text = "Installed: ${build.versionLabel} (${build.buildLabel})",
                             color = PrimaryCyan,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2285,7 +2230,7 @@ fun CheckForUpdateFullScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Installed v$versionName matches latest release ${release.tagName}",
+                                text = "Installed ${build.versionLabel} matches latest release ${release.tagName}",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.sp,
                                 fontFamily = SoraFamily,
@@ -2366,7 +2311,7 @@ fun CheckForUpdateFullScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Installed: v$versionName → Latest: ${release.tagName}",
+                                text = "Installed: ${build.versionLabel} → Latest: ${release.tagName}",
                                 color = PrimaryCyan,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -2382,7 +2327,11 @@ fun CheckForUpdateFullScreen(
                                 )
                             }
 
-                            if (!release.notesSummary.isNullOrBlank()) {
+                            val releaseSummary = remember(release) {
+                                release.releaseSummary
+                                    ?: ReleaseSummaryExtractor.extract(release.rawBody ?: release.notesSummary)
+                            }
+                            if (releaseSummary != null && releaseSummary.isNotEmpty) {
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Box(
                                     modifier = Modifier
@@ -2400,14 +2349,29 @@ fun CheckForUpdateFullScreen(
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = SoraFamily
                                         )
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = release.notesSummary,
-                                            color = Color(0xFFCBD5E1),
-                                            fontSize = 11.sp,
-                                            lineHeight = 15.sp,
-                                            fontFamily = SoraFamily
-                                        )
+                                        val summaryTitle = releaseSummary.title?.takeIf { it.isNotBlank() }
+                                        val summaryBody = releaseSummary.body?.takeIf { it.isNotBlank() }
+                                        if (summaryTitle != null) {
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = summaryTitle,
+                                                color = Color.White,
+                                                fontSize = 13.sp,
+                                                lineHeight = 18.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                fontFamily = SoraFamily
+                                            )
+                                        }
+                                        if (summaryBody != null) {
+                                            Spacer(modifier = Modifier.height(if (summaryTitle != null) 6.dp else 4.dp))
+                                            Text(
+                                                text = summaryBody,
+                                                color = Color(0xFFCBD5E1),
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.sp,
+                                                fontFamily = SoraFamily
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2479,7 +2443,7 @@ fun CheckForUpdateFullScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "No published releases found on GitHub. Running local build v$versionName.",
+                                text = "No published releases found on GitHub.",
                                 color = Color(0xFF94A3B8),
                                 fontSize = 12.sp,
                                 fontFamily = SoraFamily,
@@ -2612,12 +2576,9 @@ fun CheckForUpdateFullScreen(
         }
 
         // Build & Native Core Diagnostics Card
-        val primaryAbi = remember {
-            Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() } ?: "arm64-v8a"
-        }
         SettingsSectionCard(
             title = "Build & Native Core Diagnostics",
-            subtitle = "Verified compilation targets & bundled native libraries"
+            subtitle = "Installed package and device information"
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -2632,16 +2593,16 @@ fun CheckForUpdateFullScreen(
                 ) {
                     DiagnosticMetricTile(
                         label = "Installed Version",
-                        primaryValue = "v$versionName",
-                        secondaryCaption = "Build $versionCode",
+                        primaryValue = build.versionLabel,
+                        secondaryCaption = build.buildLabel,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                     )
                     DiagnosticMetricTile(
-                        label = "Target Platform",
-                        primaryValue = "Target SDK 36",
-                        secondaryCaption = "Compile SDK 37",
+                        label = "Target SDK",
+                        primaryValue = build.targetLabel,
+                        secondaryCaption = "Compile SDK unavailable",
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -2655,18 +2616,17 @@ fun CheckForUpdateFullScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     DiagnosticMetricTile(
-                        label = "Memory Alignment",
-                        primaryValue = "16KB Aligned",
-                        secondaryCaption = "Android 15+",
-                        valueColor = PrimaryCyan,
+                        label = "Native Alignment",
+                        primaryValue = build.nativeAlignmentLabel,
+                        secondaryCaption = "APK verification required",
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
                     )
                     DiagnosticMetricTile(
-                        label = "Device ABI",
-                        primaryValue = primaryAbi,
-                        secondaryCaption = "Runtime Arch",
+                        label = "Device ABI Preference",
+                        primaryValue = build.preferredDeviceAbi,
+                        secondaryCaption = "Library availability unknown",
                         isMonospace = true,
                         modifier = Modifier
                             .weight(1f)
@@ -2706,7 +2666,7 @@ fun CheckForUpdateFullScreen(
 
                 // Full-Width Native Engines Card
                 NativeEnginesDiagnosticCard(
-                    engines = listOf("libopenconnect.so", "libstoken.so", "libv2ray.aar")
+                    engines = listOf("OpenConnect", "Xray-core")
                 )
             }
         }
@@ -2723,29 +2683,7 @@ fun AboutFullScreen(
 ) {
     val context = LocalContext.current
 
-    val (versionName, versionCode) = remember(context) {
-        try {
-            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    context.packageName,
-                    android.content.pm.PackageManager.PackageInfoFlags.of(0)
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(context.packageName, 0)
-            }
-            val vName = packageInfo.versionName ?: "1.0"
-            val vCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                packageInfo.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                packageInfo.versionCode.toLong()
-            }
-            Pair(vName, vCode)
-        } catch (_: Exception) {
-            Pair("1.0", 1L)
-        }
-    }
+    val build = remember(context) { readBuildDiagnostics(context) }
 
     SettingsFullScreenScaffold(
         title = "About HybridNest",
@@ -2811,7 +2749,7 @@ fun AboutFullScreen(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "v$versionName (Build $versionCode)",
+                        text = "${build.versionLabel} (${build.buildLabel})",
                         color = PrimaryCyan,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -2850,7 +2788,7 @@ fun AboutFullScreen(
 
             AboutProtocolRow(
                 title = "WireGuard",
-                description = "User-space gVisor netstack outbound (noKernelTun) with pure-Kotlin RFC 7748 Curve25519 key derivation.",
+                description = "Xray userspace WireGuard outbound (noKernelTun) with pure-Kotlin RFC 7748 Curve25519 key derivation.",
                 iconRes = R.drawable.ic_wireguard
             )
 
@@ -2879,11 +2817,31 @@ fun AboutFullScreen(
             HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.06f))
 
             AboutGuaranteeRow(
-                title = "16KB Memory Page Size Compatibility",
-                description = "Native binaries aligned and tested for modern Android 15 & 16 runtimes."
+                title = "Native Alignment",
+                description = build.nativeAlignmentLabel
             )
         }
     }
+}
+
+private fun readBuildDiagnostics(context: android.content.Context): BuildDiagnostics {
+    val info = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                android.content.pm.PackageManager.PackageInfoFlags.of(0)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
+    }.getOrNull()
+    return BuildDiagnostics(
+        versionName = info?.versionName?.takeIf { it.isNotBlank() },
+        versionCode = info?.let(androidx.core.content.pm.PackageInfoCompat::getLongVersionCode),
+        targetSdk = context.applicationInfo.targetSdkVersion.takeIf { it > 0 },
+        deviceAbis = Build.SUPPORTED_ABIS.toList()
+    )
 }
 
 @Composable
@@ -2947,7 +2905,7 @@ private fun NativeEnginesDiagnosticCard(engines: List<String>) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
-            text = "BUNDLED NATIVE ENGINES",
+            text = "ENGINE VERSIONS UNAVAILABLE",
             color = Color(0xFF94A3B8),
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
@@ -2980,7 +2938,7 @@ private fun NativeEnginePill(name: String) {
             modifier = Modifier
                 .size(6.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF10B981))
+                .background(Color(0xFF94A3B8))
         )
         Text(
             text = name,
@@ -3094,7 +3052,6 @@ fun DrawerModalHost(
     activeModal: DrawerModalType,
     onDismiss: () -> Unit,
     viewModel: DashboardViewModel,
-    onOpenPerAppRouting: () -> Unit,
     connectionState: ConnectionState = ConnectionState.DISCONNECTED,
     onShowConnectionWarning: (String) -> Unit = {}
 ) {
@@ -3369,7 +3326,7 @@ fun ExportWarningDialog(
                         Spacer(modifier = Modifier.height(16.dp))
 
                         Text(
-                            text = "The exported backup is unencrypted (plaintext) JSON and includes sensitive credentials, such as saved passwords and WireGuard private keys.\n\nAnyone with access to your clipboard or this text can view these credentials. Please store the backup securely and clear your clipboard after pasting.",
+                            text = "This copies an unencrypted backup containing saved credentials, private keys, and subscription links to the clipboard. Store it securely and clear the clipboard after pasting.",
                             color = TextSecondary,
                             fontSize = 14.sp,
                             fontFamily = SoraFamily,

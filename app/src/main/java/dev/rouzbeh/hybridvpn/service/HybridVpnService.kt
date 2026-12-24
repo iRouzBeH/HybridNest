@@ -18,13 +18,13 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
-import android.system.Os
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import dev.rouzbeh.hybridvpn.core.routing.RoutingRefusedException
 import dev.rouzbeh.hybridvpn.core.utils.LogRedactor
 import dev.rouzbeh.hybridvpn.core.vpn.ConnectivityDiagnostics
+import dev.rouzbeh.hybridvpn.core.vpn.v2ray.UnsupportedXrayTlsException
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2RayManager
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2raySettings
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.XrayConfigGenerator
@@ -36,7 +36,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
-import libv2ray.CoreCallbackHandler
 import org.json.JSONObject
 import java.io.File
 import java.net.Inet4Address
@@ -71,18 +70,13 @@ class HybridVpnService : VpnService() {
 
     private val TAG = "HybridVpnService"
     private var vpnInterface: ParcelFileDescriptor? = null
-    private var coreTunFd: java.io.FileDescriptor? = null // ADD THIS LINE
-    private var tunFdClaimedByCore = false
+    private var coreTunFd: ParcelFileDescriptor? = null
     private lateinit var settingsRepository: SettingsRepository
     private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(
         Dispatchers.IO + serviceJob +
         CoroutineExceptionHandler { _, t ->
-            android.util.Log.e(TAG, "Unhandled service coroutine failure", t)
-            emitLog("FATAL (caught): ${t::class.java.simpleName}: ${t.message}")
-            VpnStateManager.updateStateFromNative(3)
-            try { stopAllEngines(reason = "unhandled coroutine failure", intentional = false) } catch (_: Throwable) {}
-            stopSelf()
+            Log.e(TAG, "Uncaught service coroutine failure (${t.javaClass.simpleName})")
         }
     )
     private val stopScope = CoroutineScope(
@@ -111,14 +105,7 @@ class HybridVpnService : VpnService() {
      */
     private val stopLock = Any()
     private var stoppingSessionId: Long? = null
-    /**
-     * Handle to the in-flight async teardown launched by [stopAllEngines]. A new
-     * session join()s this before starting so the prior session's engine stop
-     * (which clears the shared V2Ray running flag / native OpenConnect state)
-     * always completes before a new core is started. Without this, a late
-     * teardown could leave V2RayManager.running==true, making the next
-     * startCore() silently skip startLoop -> TUN up but nothing forwarded.
-     */
+    /** Admission barrier for teardown. Native resource release is verified separately. */
     private var stopJob: Job? = null
 
     /** Diagnostic/failure reason preserved from the stop trigger through teardown. */
@@ -159,7 +146,6 @@ class HybridVpnService : VpnService() {
         val json: String,
         val serverIp: InetAddress?,
         val serverPort: Int,
-        val originalHost: String,
         val skipTcpPreflight: Boolean = false
     )
 
@@ -194,8 +180,6 @@ class HybridVpnService : VpnService() {
             val endpoints = XrayConfigGenerator.extractAllProxyEndpoints(root)
             var primaryServerIp: InetAddress? = null
             var primaryPort = 0
-            var primaryHost = ""
-
             for ((host, port) in endpoints) {
                 if (skipDnsPinning && !SettingsValidator.isValidIpv4(host)) {
                     continue
@@ -211,16 +195,15 @@ class HybridVpnService : VpnService() {
                     if (primaryServerIp == null) {
                         primaryServerIp = selectedAddress
                         primaryPort = port
-                        primaryHost = host
                     }
                     if (!skipDnsPinning && !XrayConfigGenerator.isPureIpAddress(host)) {
                         val pinned = XrayConfigGenerator.pinServerDomainResolution(root, host, selectedIp)
                         if (pinned) {
-                            emitLog("CUSTOM DNS bootstrap: $host pinned to $selectedIp and routed direct")
+                            emitLog("CUSTOM DNS bootstrap: proxy endpoint pinned and routed direct")
                         }
                     }
                 } catch (t: Throwable) {
-                    emitLog("CUSTOM DNS resolve skipped for $host: ${t.message}")
+                    emitLog("CUSTOM DNS resolution skipped (${t.javaClass.simpleName})")
                 }
             }
 
@@ -232,7 +215,6 @@ class HybridVpnService : VpnService() {
                 json = root.toString(2),
                 serverIp = primaryServerIp,
                 serverPort = primaryPort,
-                originalHost = primaryHost.ifBlank { "custom" },
                 skipTcpPreflight = skipPreflight
             )
         }
@@ -254,7 +236,7 @@ class HybridVpnService : VpnService() {
             } else {
                 null
             }
-            emitLog("DNS bootstrap/pinning skipped for $protocol endpoint $originalHost:$serverPort")
+            emitLog("DNS bootstrap/pinning skipped for $protocol endpoint")
         } else {
             val resolvedAddresses = InetAddress.getAllByName(originalHost)
             selectedAddress = resolvedAddresses.filterIsInstance<Inet4Address>().firstOrNull()
@@ -262,7 +244,7 @@ class HybridVpnService : VpnService() {
             val selectedIp = selectedAddress.hostAddress ?: error("Resolved server address has no textual IP")
 
             XrayConfigGenerator.updateProxyOutboundEndpoint(root, selectedIp)
-            emitLog("Pinned $protocol endpoint: $originalHost -> $selectedIp:$serverPort")
+            emitLog("Pinned $protocol endpoint")
 
             // Proxy-server-domain bootstrap (mirrors upstream v2rayNG
             // resolveOutboundDomainsToHosts): pin the already-resolved IP into
@@ -275,10 +257,10 @@ class HybridVpnService : VpnService() {
                     root, originalHost, selectedIp
                 )
                 if (pinned) {
-                    emitLog("DNS bootstrap: $originalHost pinned to $selectedIp and routed direct")
+                    emitLog("DNS bootstrap: endpoint pinned and routed direct")
                 }
             } catch (t: Throwable) {
-                emitLog("DNS bootstrap failed (non-fatal): ${t.message}")
+                emitLog("DNS bootstrap failed (non-fatal): ${t.javaClass.simpleName}")
             }
         }
 
@@ -286,7 +268,6 @@ class HybridVpnService : VpnService() {
             json = root.toString(2),
             serverIp = selectedAddress,
             serverPort = serverPort,
-            originalHost = originalHost,
             skipTcpPreflight = false
         )
     }
@@ -296,10 +277,10 @@ class HybridVpnService : VpnService() {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(address, port), 5_000)
             }
-            emitLog("Direct TCP preflight succeeded: ${address.hostAddress}:$port")
+            emitLog("Direct TCP preflight succeeded")
             true
         } catch (t: Throwable) {
-            emitLog("Direct TCP preflight failed for ${address.hostAddress}:$port: ${t.message}")
+            emitLog("Direct TCP preflight failed (${t.javaClass.simpleName})")
             false
         }
     }
@@ -391,24 +372,26 @@ class HybridVpnService : VpnService() {
         } catch (_: Throwable) {}
     }
 
-    private val v2rayCallbacks = object : CoreCallbackHandler {
-        override fun startup(): Long { emitLog("XRAY: startup()"); return 0L }
-        override fun shutdown(): Long { emitLog("XRAY: shutdown()"); return 0L }
-        override fun onEmitStatus(p0: Long, status: String?): Long {
-            val msg = status ?: return 0L
-            if (!msg.contains("RpcSession") && !msg.contains("IpcRuntime")) emitLog("XRAY: $msg")
-            if (msg.startsWith("CORE ERROR") || msg.startsWith("START FAILED")) {
-                emitLog("FATAL Xray status: $msg")
-                VpnStateManager.updateStateFromNative(3)
-                try { stopAllEngines(reason = "Xray core error: $msg", intentional = false) } catch (_: Throwable) {}
-                stopSelf()
-            }
-            return 0L
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
+        serviceScope.launch {
+            VpnStateManager.connectionState.collect { state ->
+                if (state == ConnectionState.FAILED || state == ConnectionState.DISCONNECTED) {
+                    synchronized(stopLock) {
+                        if (currentConnectedProtocol == VpnProtocol.OpenConnect &&
+                            ownsStartup(sessionId) &&
+                            VpnStateManager.connectionState.value == state
+                        ) {
+                            stopAllEngines(
+                                reason = "AnyConnect stopped",
+                                intentional = false,
+                                preserveFailure = (state == ConnectionState.FAILED)
+                            )
+                        }
+                    }
+                }
+            }
+        }
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -481,7 +464,12 @@ class HybridVpnService : VpnService() {
                 currentConnectedProtocol == VpnProtocol.OpenConnect
             if (state != ConnectionState.CONNECTED || !isKnownVpn) {
                 emitLog("Restarted with null intent but state is $state. Stopping.")
-                stopAllEngines(reason = "null intent restart", intentional = true, startId = startId)
+                if (sessionId == 0L) {
+                    removeVpnNotification()
+                    stopSelfResult(startId)
+                } else {
+                    stopAllEngines(reason = "null intent restart", intentional = true, startId = startId)
+                }
                 return START_NOT_STICKY
             }
         }
@@ -495,7 +483,7 @@ class HybridVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 synchronized(stopLock) {
-                    if (stoppingSessionId != null && stoppingSessionId != 0L) {
+                    if (stoppingSessionId == sessionId) {
                         emitLog("Stop action received (${intent.action}) while teardown of session $stoppingSessionId already in progress - ignoring duplicate.")
                         return START_NOT_STICKY
                     }
@@ -512,13 +500,6 @@ class HybridVpnService : VpnService() {
             "ACTION_REQUEST_STATE_SYNC" -> {
                 replyToStateSyncRequest()
                 return START_NOT_STICKY
-            }
-            ACTION_START_VPN -> {
-                currentConnectedProtocol = when (intent.getStringExtra(EXTRA_PROTOCOL)) {
-                    VpnProtocol.WireGuard.title -> VpnProtocol.WireGuard
-                    VpnProtocol.V2rayNG.title -> VpnProtocol.V2rayNG
-                    else -> VpnProtocol.OpenConnect
-                }
             }
         }
 
@@ -537,27 +518,33 @@ class HybridVpnService : VpnService() {
         requestedProtocol: String?,
         profileOverride: dev.rouzbeh.hybridvpn.data.local.VpnProfile? = null,
         isAutoReconnect: Boolean = false
-    ) {
-        val priorSessionId = sessionId
-        val nextSessionId = System.currentTimeMillis().let { if (it <= priorSessionId) priorSessionId + 1 else it }
+    ): Unit = synchronized(stopLock) {
+        val nextSessionId = maxOf(System.currentTimeMillis(), VpnStateManager.currentSessionId + 1)
         sessionId = nextSessionId
         VpnStateManager.setCurrentSessionId(nextSessionId)
         VpnStateManager.clearIntentionalCancel()
         isIntentionalDisconnect = false
         if (!isAutoReconnect) {
             VpnStateManager.clearPreservedUptime()
-            VpnStateManager.updateStateFromNative(1)
+            VpnStateManager.updateStateFromNativeForSession(1, nextSessionId)
         } else {
             VpnStateManager.updateState(ConnectionState.RECONNECTING)
         }
 
         emitLog(if (isAutoReconnect) "VpnService auto-reconnecting session #$nextSessionId." else "VpnService started.")
 
-        startNotificationLoop()
+        startNotificationLoop(nextSessionId)
 
-        connectionJob?.cancel()
-        connectionJob = serviceScope.launch {
-            establishSession(requestedProtocol, priorSessionId, nextSessionId)
+        val previousStartup = connectionJob
+        previousStartup?.cancel()
+        val startupFailure = CoroutineExceptionHandler { _, cause ->
+            Log.e(TAG, "VPN startup failed (${cause.javaClass.simpleName})")
+            failStartup(nextSessionId)
+        }
+        connectionJob = serviceScope.launch(startupFailure) {
+            previousStartup?.join()
+            if (!establishSession(requestedProtocol, nextSessionId)) return@launch
+            ensureActive()
 
             val activeProfile = profileOverride ?: AppDatabase.getDatabase(applicationContext)
                 .vpnProfileDao()
@@ -565,11 +552,7 @@ class HybridVpnService : VpnService() {
                 .firstOrNull()
             if (activeProfile == null) {
                 emitLog("No active profile found. Stopping.")
-                activeSessionParams = null
-                stopNetworkMonitor()
-                VpnStateManager.updateStateFromNative(3)
-                removeVpnNotification()
-                stopSelf()
+                failStartup(nextSessionId)
                 return@launch
             }
             val resolvedProtocol = when (activeProfile.protocol) {
@@ -577,55 +560,61 @@ class HybridVpnService : VpnService() {
                 VpnProtocol.V2rayNG.title -> VpnProtocol.V2rayNG
                 else -> VpnProtocol.OpenConnect
             }
-            currentConnectedProtocol = resolvedProtocol
-            activeSessionParams = ActiveSessionParams(resolvedProtocol, activeProfile)
+            synchronized(stopLock) {
+                if (!ownsStartup(nextSessionId)) return@launch
+                currentConnectedProtocol = resolvedProtocol
+                activeSessionParams = ActiveSessionParams(resolvedProtocol, activeProfile)
+            }
 
             launch {
                 var checkedForThisSession = false
                 var startedSessionExtras = false
                 val observedSessionId = nextSessionId
                 VpnStateManager.connectionState.collect { state ->
-                    val sessionCurrent = sessionId == observedSessionId
-                    if (!sessionCurrent) {
-                        android.util.Log.d(TAG, "Observer for superseded session $observedSessionId ignored state $state")
-                        return@collect
-                    }
-                    if (state == ConnectionState.CONNECTED) {
-                        currentConnectedProtocol?.let { proto ->
-                            BroadcastStateManager.broadcastConnectedStateDetailed(applicationContext, proto)
+                    synchronized(stopLock) {
+                        if (!ownsStartup(observedSessionId)) {
+                            android.util.Log.d(TAG, "Observer for superseded session $observedSessionId ignored state $state")
+                            return@collect
                         }
-                        if (!startedSessionExtras) {
-                            startedSessionExtras = true
-                            VpnStateManager.startEngine(applicationContext, forceRestart = true)
-                            startNetworkMonitor(observedSessionId)
-                        }
-                        if (!checkedForThisSession &&
-                            currentConnectedProtocol != VpnProtocol.V2rayNG &&
-                            currentConnectedProtocol != VpnProtocol.WireGuard
-                        ) {
-                            checkedForThisSession = true
-                            launchConnectivityCheck(observedSessionId)
-                        }
-                    } else if (state.isTerminal) {
-                        if (!VpnStateManager.isWaitingForNetwork.value) {
-                            activeSessionParams = null
-                            stopNetworkMonitor()
+                        if (state == ConnectionState.CONNECTED) {
+                            currentConnectedProtocol?.let { proto ->
+                                BroadcastStateManager.broadcastConnectedStateDetailed(applicationContext, proto)
+                            }
+                            if (!startedSessionExtras) {
+                                startedSessionExtras = true
+                                VpnStateManager.startEngine(applicationContext, forceRestart = true)
+                                startNetworkMonitor(observedSessionId)
+                            }
+                            if (!checkedForThisSession &&
+                                currentConnectedProtocol != VpnProtocol.V2rayNG &&
+                                currentConnectedProtocol != VpnProtocol.WireGuard
+                            ) {
+                                checkedForThisSession = true
+                                launchConnectivityCheck(observedSessionId)
+                            }
+                        } else if (state.isTerminal) {
+                            if (!VpnStateManager.isWaitingForNetwork.value) {
+                                activeSessionParams = null
+                                stopNetworkMonitor()
+                            }
                         }
                     }
                 }
             }
 
             when (activeProfile.protocol) {
-                "WireGuard", "v2rayNG" -> startV2Ray(activeProfile)
-                else -> startOpenConnectPath(activeProfile)
+                "WireGuard", "v2rayNG" -> startV2Ray(activeProfile, nextSessionId)
+                else -> startOpenConnectPath(activeProfile, nextSessionId)
             }
         }
+        Unit
     }
 
-    private fun startNotificationLoop() {
+    private fun startNotificationLoop(forSessionId: Long) {
         notificationJob?.cancel()
         notificationJob = serviceScope.launch(Dispatchers.IO) {
             VpnStateManager.connectionState.collectLatest { state ->
+                if (VpnStateManager.currentSessionId != forSessionId) return@collectLatest
                 if (state.isTerminal || state == ConnectionState.CANCELING) {
                     removeVpnNotification()
                     return@collectLatest
@@ -639,11 +628,17 @@ class HybridVpnService : VpnService() {
                     notifyIfChanged("HybridNest", "Disconnecting...", bypassIntervalThrottle = true)
                 } else if (state == ConnectionState.CONNECTED) {
                     var forceNextTick = true
-                    while (coroutineContext.isActive && VpnStateManager.connectionState.value == ConnectionState.CONNECTED) {
+                    while (coroutineContext.isActive &&
+                        VpnStateManager.currentSessionId == forSessionId &&
+                        VpnStateManager.connectionState.value == ConnectionState.CONNECTED
+                    ) {
                         if (!isScreenInteractive.value) {
                             isScreenInteractive.first { it }
                             forceNextTick = true
-                            if (!coroutineContext.isActive || VpnStateManager.connectionState.value != ConnectionState.CONNECTED) {
+                            if (!coroutineContext.isActive ||
+                                VpnStateManager.currentSessionId != forSessionId ||
+                                VpnStateManager.connectionState.value != ConnectionState.CONNECTED
+                            ) {
                                 break
                             }
                         }
@@ -680,66 +675,59 @@ class HybridVpnService : VpnService() {
         } catch (_: Throwable) {}
     }
 
+    private fun ownsStartup(id: Long): Boolean =
+        sessionId == id && VpnStateManager.currentSessionId == id &&
+            stoppingSessionId == null && !isIntentionalDisconnect
+
+    private fun takeTunnelDescriptors(): Pair<ParcelFileDescriptor?, ParcelFileDescriptor?> {
+        val descriptors = vpnInterface to coreTunFd
+        vpnInterface = null
+        coreTunFd = null
+        return descriptors
+    }
+
+    private fun closeTunnelDescriptors(descriptors: Pair<ParcelFileDescriptor?, ParcelFileDescriptor?>) {
+        runCatching { descriptors.first?.close() }
+        runCatching { descriptors.second?.close() }
+    }
+
+    private fun failStartup(id: Long, code: Int = 3) {
+        synchronized(stopLock) {
+            if (!ownsStartup(id)) return
+            VpnStateManager.updateStateFromNativeForSession(code, id)
+            stopAllEngines(reason = "VPN startup failed", intentional = false, preserveFailure = true)
+        }
+    }
+
     /**
      * Establishes session identity: captures profile-independent session data
      * (session id, routing snapshot) at connection start. Callbacks/results from
      * superseded sessions are ignored via the session id captured in observers.
      */
-    private suspend fun establishSession(protocolTitle: String?, priorSessionId: Long, currentSessionId: Long) {
-        // Superseded-session hygiene: if a previous session left a TUN behind and no teardown is in progress,
-        // tear down its handles/engines before starting the new core. If a teardown (stopJob) is already
-        // in progress from a prior disconnect, simply await it below without re-emitting DISCONNECTING.
-        if (stoppingSessionId == null && (vpnInterface != null || coreTunFd != null || V2RayManager.isRunning())) {
-            emitLog("New session requested while prior session handles are still open; tearing down prior handles first.")
-            if (nativeLibLoaded) {
-                try { interruptOpenConnectNative() } catch (e: Throwable) { Log.w(TAG, "interruptOpenConnectNative failed", e) }
-            }
-            val wasXray = V2RayManager.isRunning() ||
-                currentConnectedProtocol == VpnProtocol.V2rayNG ||
-                currentConnectedProtocol == VpnProtocol.WireGuard
-            val fdToClose = coreTunFd
-            val pfdToClose = vpnInterface
-            coreTunFd = null
-            vpnInterface = null
-            tunFdClaimedByCore = false
-            try { stopOpenConnectNative() } catch (e: Throwable) { Log.e(TAG, "stopOpenConnectNative failed", e) }
-            if (wasXray) {
-                try { pfdToClose?.close() } catch (_: Throwable) {}
-                try { V2RayManager.stopCore() } catch (e: Throwable) { Log.e(TAG, "V2Ray stop failed", e) }
-                try { fdToClose?.let { Os.close(it) } } catch (_: Throwable) {}
-            } else {
-                try { V2RayManager.stopCore() } catch (e: Throwable) { Log.e(TAG, "V2Ray stop failed", e) }
-                try { fdToClose?.let { Os.close(it) } } catch (_: Throwable) {}
-                try { pfdToClose?.close() } catch (_: Throwable) {}
-            }
-        } else if (stoppingSessionId != null && priorSessionId != 0L) {
-            emitLog("New session requested while prior session teardown is in progress; waiting for teardown completion first.")
-            awaitTeardownCompletion(deadlineMs = 5_000, expectSessionId = priorSessionId)
+    private suspend fun establishSession(protocolTitle: String?, currentSessionId: Long): Boolean {
+        synchronized(stopLock) { stopJob }?.join()
+        val previousTun = synchronized(stopLock) {
+            if (!ownsStartup(currentSessionId)) return false
+            takeTunnelDescriptors()
         }
-        // Hard serialization of stop-then-start: even if the state-based wait
-        // above was skipped (handles already cleared) or timed out, the prior
-        // async teardown job must finish before a new core is started. This
-        // guarantees V2RayManager.stopCore() has cleared the shared `running`
-        // flag so the new startCore() actually launches startLoop instead of
-        // early-returning on a stale "running" flag (the connected-but-no-
-        // traffic bug). join() is a no-op when no teardown is in flight.
-        try {
-            stopJob?.join()
-        } catch (t: Throwable) {
-            Log.w(TAG, "stopJob join failed", t)
+        // Native stop is bounded and retains ownership if the underlying call is unfinished.
+        val openConnectStopped = !nativeLibLoaded || stopOpenConnectNative(currentSessionId - 1)
+        val releasePreviousTun: (() -> Unit)? = if (previousTun.first != null || previousTun.second != null) {
+            { closeTunnelDescriptors(previousTun) }
+        } else {
+            null
         }
-        stopJob = null
-
-        if (sessionId == currentSessionId) {
-            VpnStateManager.setCurrentSessionId(currentSessionId)
-            VpnStateManager.clearIntentionalCancel()
-            val curState = VpnStateManager.connectionState.value
-            if (curState != ConnectionState.CONNECTING && curState != ConnectionState.RECONNECTING) {
-                VpnStateManager.updateState(ConnectionState.CONNECTING)
-            }
+        val xrayStopped = V2RayManager.stopCore(currentSessionId - 1, releasePreviousTun)
+        if (!openConnectStopped || !xrayStopped) {
+            failStartup(currentSessionId, VpnStateManager.NATIVE_STOP_UNFINISHED)
+            return false
         }
+        currentCoroutineContext().ensureActive()
         val snapshot = settingsRepository.snapshotRoutingPolicy()
-        sessionRoutingPolicy = snapshot
+        synchronized(stopLock) {
+            if (!ownsStartup(currentSessionId)) return false
+            sessionRoutingPolicy = snapshot
+        }
 
         // Snapshot/revision consistency diagnostics: the settings the user sees NOW
         // must be the snapshot we captured. A mismatch means settings were written
@@ -753,34 +741,52 @@ class HybridVpnService : VpnService() {
         }
 
         emitLog(
-            "Session #" + sessionId + " started (requested protocol=" +
+            "Session #$currentSessionId started (requested protocol=" +
                 (protocolTitle ?: "from profile") + "), policy r" + snapshot.revision + ": " +
                 snapshot.describe()
         )
+        return true
     }
 
-    private suspend fun startV2Ray(activeProfile: dev.rouzbeh.hybridvpn.data.local.VpnProfile) {
+    private suspend fun startV2Ray(
+        activeProfile: dev.rouzbeh.hybridvpn.data.local.VpnProfile,
+        forSessionId: Long
+    ) {
         val settings = SettingsRepository(applicationContext).also { it.syncRuntimeSettings() }
         val isWireGuard = currentConnectedProtocol == VpnProtocol.WireGuard ||
             activeProfile.protocol.equals("WireGuard", ignoreCase = true) ||
             dev.rouzbeh.hybridvpn.core.vpn.wireguard.WireGuardConfig.isWireGuardConfig(activeProfile.serverAddress)
 
         val targetProtocol = if (isWireGuard) VpnProtocol.WireGuard else VpnProtocol.V2rayNG
-        currentConnectedProtocol = targetProtocol
+        synchronized(stopLock) {
+            if (!ownsStartup(forSessionId)) return
+            currentConnectedProtocol = targetProtocol
+        }
 
         emitLog("Preparing Xray assets...")
-        prepareXrayAssets()
+        try {
+            V2RayManager.ensureCoreEnvReady(applicationContext) { line -> emitLog(line) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            emitLog("FATAL: Cannot initialize Xray runtime: ${t.javaClass.simpleName}")
+            failStartup(forSessionId)
+            return
+        }
         emitLog("Generating and pinning Xray configuration for ${targetProtocol.title}...")
 
         val skipDnsPinning = isWireGuard && !settings.isWireGuardBootstrapResolveEnabled()
         val preparedConfig = try {
             preparePinnedXrayConfig(activeProfile, skipDnsPinning = skipDnsPinning)
-        } catch (t: Throwable) {
-            emitLog("FATAL: Cannot prepare Xray endpoint: ${t.message}")
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: UnsupportedXrayTlsException) {
+            emitLog("FATAL: Profile requests unsupported allowInsecure TLS.")
+            failStartup(forSessionId, VpnStateManager.XRAY_INSECURE_TLS)
+            return
+        } catch (t: Exception) {
+            emitLog("FATAL: Cannot prepare Xray endpoint: ${t.javaClass.simpleName}")
+            failStartup(forSessionId)
             return
         }
 
@@ -797,29 +803,24 @@ class HybridVpnService : VpnService() {
                 ip = "172.19.0.1",
                 dns = tunnelDns,
                 excludedServerIp = preparedConfig.serverIp,
-                tunMtu = effectiveTunMtu
+                tunMtu = effectiveTunMtu,
+                forSessionId = forSessionId
             )
         } catch (e: dev.rouzbeh.hybridvpn.core.routing.RoutingRefusedException) {
             emitLog("FATAL: Connection refused by routing policy: " + e.message)
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
+            failStartup(forSessionId)
             return
         }
 
         if (fd < 0) {
             emitLog("FATAL: TUN establish failed.")
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
+            failStartup(forSessionId)
             return
         }
 
         val transportReachable = when {
             isWireGuard -> {
-                emitLog("WireGuard UDP endpoint ${preparedConfig.serverIp?.hostAddress ?: preparedConfig.originalHost}:${preparedConfig.serverPort} prepared (TCP preflight skipped)")
+                emitLog("WireGuard UDP endpoint prepared (TCP preflight skipped)")
                 true
             }
             preparedConfig.skipTcpPreflight || preparedConfig.serverIp == null -> {
@@ -833,11 +834,7 @@ class HybridVpnService : VpnService() {
 
         if (!transportReachable) {
             emitLog("FATAL: Direct TCP connection to the pinned endpoint failed.")
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopAllEngines(reason = "Xray endpoint unreachable (transport preflight)", intentional = false)
-            stopSelf()
+            failStartup(forSessionId)
             return
         }
 
@@ -846,36 +843,38 @@ class HybridVpnService : VpnService() {
         logV2rayEffectiveConfig(preparedConfig.json)
 
         emitLog("Starting Xray core with tun fd=$fd for ${targetProtocol.title}...")
-        val ok = dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2RayManager.startCore(applicationContext, preparedConfig.json, fd, v2rayCallbacks)
-
-        if (!ok) {
-            emitLog("FATAL: startCore returned false.")
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
+        val startup = try {
+            synchronized(stopLock) {
+                if (!ownsStartup(forSessionId)) return
+                V2RayManager.beginStart(applicationContext, forSessionId, preparedConfig.json, fd) { _, status ->
+                    val msg = status ?: return@beginStart
+                    if (!msg.contains("RpcSession") && !msg.contains("IpcRuntime")) {
+                        emitLog("XRAY: $msg")
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+        if (startup == null || withTimeoutOrNull(15_000L) { startup.await() } != true) {
+            emitLog("FATAL: ${targetProtocol.title} core failed to acknowledge startup.")
+            failStartup(forSessionId)
             return
         }
-
-        // Verification delay to allow startLoop to confirm core loop startup before marking CONNECTED
-        delay(100)
-        if (!dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2RayManager.isRunning() || VpnStateManager.connectionState.value == ConnectionState.ERROR) {
-            emitLog("FATAL: Xray core failed immediately after startLoop.")
-            activeSessionParams = null
-            stopNetworkMonitor()
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
-            return
+        currentCoroutineContext().ensureActive()
+        synchronized(stopLock) {
+            if (!ownsStartup(forSessionId)) return
+            BroadcastStateManager.broadcastConnectedStateDetailed(applicationContext, targetProtocol)
+            VpnStateManager.updateStateFromNativeForSession(2, forSessionId)
+            if (isWireGuard) {
+                emitLog("WireGuard Xray core acknowledged readiness (peer handshake not verified by core startup). Running diagnostic connectivity check via local proxy.")
+            } else {
+                emitLog("${targetProtocol.title} core acknowledged tunnel readiness. Running diagnostic connectivity check via local proxy.")
+            }
+            launchConnectivityCheck(forSessionId)
         }
-
-        // Tunnel + core are up: mark CONNECTED immediately (tunnel-ready truth).
-        // The HTTP check becomes diagnostic-only (degraded flag), consistent with
-        // OpenConnect; the launchConnectivityCheck path skips V2Ray, so run
-        // it here with the local proxy explicitly.
-        BroadcastStateManager.broadcastConnectedStateDetailed(applicationContext, targetProtocol)
-        VpnStateManager.updateStateFromNative(2)
-        emitLog("${targetProtocol.title} core started; marking CONNECTED (tunnel-ready). Running diagnostic connectivity check via local proxy.")
-        launchConnectivityCheck(sessionId)
     }
 
     /**
@@ -911,7 +910,7 @@ class HybridVpnService : VpnService() {
                 mux.optInt("xudpConcurrency", -1) > 0) "XUDP via proxy" else "direct/best-effort"
             emitLog("V2Ray UDP mode: $udpMode")
         } catch (t: Throwable) {
-            emitLog("V2Ray diagnostics parse failed (non-fatal): ${t.message}")
+            emitLog("V2Ray diagnostics parse failed (${t.javaClass.simpleName})")
         }
     }
 
@@ -942,7 +941,8 @@ class HybridVpnService : VpnService() {
     }.getOrDefault(false)
 
     @androidx.annotation.Keep
-    private fun establishTunNative(ip: String, dns: String): Int {
+    private fun establishTunNative(ip: String, dns: String, forSessionId: Long): Int {
+        if (synchronized(stopLock) { !canPublishAnyConnectTun(forSessionId) }) return -1
         emitLog("Establishing standard TUN for OpenConnect...")
         if (VpnService.prepare(this) != null) {
             emitLog("FATAL: VPN consent not granted / revoked.")
@@ -984,11 +984,11 @@ class HybridVpnService : VpnService() {
 
         // RoutingRefusedException propagates to the caller (JNI callback wrapper or
         // startV2Ray) which reports the refusal; never silently widened to global.
-        applyPerAppRouting(builder)
-
         val pfd = try {
+            applyPerAppRouting(builder)
             builder.establish()
         } catch (e: dev.rouzbeh.hybridvpn.core.routing.RoutingRefusedException) {
+            emitLog("FATAL: Connection refused by routing policy: " + e.message)
             activeSessionParams = null
             stopNetworkMonitor()
             throw e // Refusals must not be masked as generic establish failures.
@@ -997,38 +997,53 @@ class HybridVpnService : VpnService() {
             null
         } ?: return -1
 
-        vpnInterface = pfd
-        RoutingPolicyStatus.publish(
-            sessionId = sessionId,
-            revision = sessionRoutingPolicy?.revision ?: -1L,
-            protocol = currentConnectedProtocol?.title ?: "OpenConnect",
-            nowMs = System.currentTimeMillis()
-        )
-        emitLog(
-            "Routing applied: tunnel established with policy r" +
-                (sessionRoutingPolicy?.revision ?: -1L) + " (session $sessionId)"
-        )
-        return try {
-            val dup = android.system.Os.dup(pfd.fileDescriptor)
-            coreTunFd = dup
-            tunFdClaimedByCore = true
-            val f = java.io.FileDescriptor::class.java.getDeclaredField("descriptor").apply { isAccessible = true }
-            f.getInt(dup)
-        } catch (t: Throwable) {
-            emitLog("dup() failed, falling back to detachFd(): ${t.message}")
-            tunFdClaimedByCore = true
-            val raw = pfd.detachFd()
-            vpnInterface = null
-            raw
+        return synchronized(stopLock) {
+            if (!canPublishAnyConnectTun(forSessionId)) {
+                runCatching { pfd.close() }
+                return@synchronized -1
+            }
+            val duplicate = try {
+                ParcelFileDescriptor.dup(pfd.fileDescriptor)
+            } catch (_: java.io.IOException) {
+                runCatching { pfd.close() }
+                emitLog("Unable to duplicate the AnyConnect tunnel descriptor.")
+                return@synchronized -1
+            }
+            try {
+                RoutingPolicyStatus.publish(
+                    sessionId = forSessionId,
+                    revision = sessionRoutingPolicy?.revision ?: -1L,
+                    protocol = VpnProtocol.OpenConnect.title,
+                    nowMs = System.currentTimeMillis()
+                )
+                // Transfer a duplicate to the JNI worker. The original remains service-owned.
+                val nativeFd = duplicate.detachFd()
+                vpnInterface = pfd
+                nativeFd
+            } catch (failure: Throwable) {
+                runCatching { duplicate.close() }
+                runCatching { pfd.close() }
+                throw failure
+            }
         }
     }
+
+    private fun canPublishAnyConnectTun(forSessionId: Long): Boolean =
+        ownsStartup(forSessionId) && currentConnectedProtocol == VpnProtocol.OpenConnect && vpnInterface == null
+
+    private fun canPublishXrayTun(forSessionId: Long): Boolean =
+        ownsStartup(forSessionId) &&
+            (currentConnectedProtocol == VpnProtocol.V2rayNG || currentConnectedProtocol == VpnProtocol.WireGuard) &&
+            vpnInterface == null
 
     private fun establishTunNative(
         ip: String,
         dns: String,
         excludedServerIp: InetAddress?,
-        tunMtu: Int = XrayConfigGenerator.DEFAULT_TUN_MTU
+        tunMtu: Int = XrayConfigGenerator.DEFAULT_TUN_MTU,
+        forSessionId: Long
     ): Int {
+        if (synchronized(stopLock) { !canPublishXrayTun(forSessionId) }) return -1
         if (VpnService.prepare(this) != null) {
             emitLog("FATAL: VPN consent not granted / revoked.")
             return -1
@@ -1084,7 +1099,7 @@ class HybridVpnService : VpnService() {
             }
         } else {
             builder.addIpv4DefaultRouteExcept(excludedServerIp)
-            emitLog("Excluded Xray server from VPN routes: ${excludedServerIp.hostAddress}")
+            emitLog("Excluded Xray server from VPN routes")
         }
 
         // Xray config is pinned to IPs, so `dns` is a literal resolver address here;
@@ -1109,9 +1124,8 @@ class HybridVpnService : VpnService() {
         }
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP_MR1) builder.setBlocking(false)
 
-        applyPerAppRouting(builder)
-
         val pfd = try {
+            applyPerAppRouting(builder)
             builder.establish()
         } catch (e: dev.rouzbeh.hybridvpn.core.routing.RoutingRefusedException) {
             activeSessionParams = null
@@ -1125,29 +1139,67 @@ class HybridVpnService : VpnService() {
             return -1
         }
 
-        vpnInterface = pfd
-        RoutingPolicyStatus.publish(
-            sessionId = sessionId,
-            revision = sessionRoutingPolicy?.revision ?: -1L,
-            protocol = currentConnectedProtocol?.title ?: "OpenConnect",
-            nowMs = System.currentTimeMillis()
-        )
-        emitLog(
-            "Routing applied: tunnel established with policy r" +
-                (sessionRoutingPolicy?.revision ?: -1L) + " (session $sessionId)"
-        )
-        return try {
-            val dup = android.system.Os.dup(pfd.fileDescriptor)
-            coreTunFd = dup // Save the duplicated FD
-            tunFdClaimedByCore = true
-            val f = java.io.FileDescriptor::class.java.getDeclaredField("descriptor").apply { isAccessible = true }
-            f.getInt(dup)
-        } catch (t: Throwable) {
-            emitLog("dup() failed, falling back to detachFd(): ${t.message}")
-            tunFdClaimedByCore = true
-            val raw = pfd.detachFd()
-            vpnInterface = null
-            raw
+        return synchronized(stopLock) {
+            if (!canPublishXrayTun(forSessionId)) {
+                runCatching { pfd.close() }
+                return@synchronized -1
+            }
+            val duplicate = try {
+                ParcelFileDescriptor.dup(pfd.fileDescriptor)
+            } catch (_: java.io.IOException) {
+                runCatching { pfd.close() }
+                emitLog("Unable to duplicate the Xray tunnel descriptor.")
+                return@synchronized -1
+            }
+            // Xray's Android TUN calls SetNonblock then duplicates its input.
+            // Keep the input open and already nonblocking so native SetNonblock
+            // only reads its flags. This avoids its close-on-F_SETFL-error path.
+            // Prefer Android Os.fcntlInt on API 30+ so Xray/WireGuard sessions
+            // do not invoke the OpenConnect-linked JNI bridge unnecessarily.
+            val nonblockingReady = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val flags = android.system.Os.fcntlInt(
+                        duplicate.fileDescriptor,
+                        android.system.OsConstants.F_GETFL,
+                        0
+                    )
+                    if (flags and android.system.OsConstants.O_NONBLOCK == 0) {
+                        android.system.Os.fcntlInt(
+                            duplicate.fileDescriptor,
+                            android.system.OsConstants.F_SETFL,
+                            flags or android.system.OsConstants.O_NONBLOCK
+                        )
+                    }
+                    (android.system.Os.fcntlInt(
+                        duplicate.fileDescriptor,
+                        android.system.OsConstants.F_GETFL,
+                        0
+                    ) and android.system.OsConstants.O_NONBLOCK) != 0
+                }.getOrDefault(false)
+            } else if (nativeLibLoaded) {
+                ensureNonblockingFdNative(duplicate.fd)
+            } else {
+                false
+            }
+            if (!nonblockingReady) {
+                runCatching { duplicate.close() }
+                runCatching { pfd.close() }
+                emitLog("Unable to prepare a nonblocking Xray tunnel descriptor.")
+                return@synchronized -1
+            }
+            vpnInterface = pfd
+            coreTunFd = duplicate
+            RoutingPolicyStatus.publish(
+                sessionId = forSessionId,
+                revision = sessionRoutingPolicy?.revision ?: -1L,
+                protocol = currentConnectedProtocol?.title ?: "OpenConnect",
+                nowMs = System.currentTimeMillis()
+            )
+            emitLog(
+                "Routing applied: tunnel established with policy r" +
+                    (sessionRoutingPolicy?.revision ?: -1L) + " (session $forSessionId)"
+            )
+            duplicate.fd
         }
     }
 
@@ -1291,20 +1343,6 @@ class HybridVpnService : VpnService() {
         }
     }
 
-    private fun prepareXrayAssets() {
-        val names = listOf("geoip.dat", "geosite.dat")
-        for (name in names) {
-            try {
-                val outFile = File(filesDir, name)
-                if (outFile.exists() && outFile.length() > 0) continue
-                assets.open(name).use { input -> outFile.outputStream().use { output -> input.copyTo(output) } }
-                emitLog("Asset copied: ${outFile.absolutePath} (${outFile.length()} bytes)")
-            } catch (t: Throwable) {
-                emitLog("Asset missing or copy failed for $name: ${t.message}")
-            }
-        }
-    }
-
     /**
      * Diagnostic-only connectivity check for the CURRENT session.
      *
@@ -1332,7 +1370,7 @@ class HybridVpnService : VpnService() {
             val isXray = proto == VpnProtocol.V2rayNG || proto == VpnProtocol.WireGuard
             val proxy = if (isXray) java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", 10809)) else java.net.Proxy.NO_PROXY
 
-            emitLog("Connectivity check starting (diagnostic only; failure will NOT disconnect).")
+            emitLog("Connectivity check starting (diagnostic only; will NOT disconnect).")
             val verdict = ConnectivityDiagnostics.runCheck(
                 context = applicationContext,
                 sessionId = forSessionId,
@@ -1343,49 +1381,25 @@ class HybridVpnService : VpnService() {
             )
 
             // Session-safety: only the owning session may publish its verdict.
-            if (sessionId != forSessionId) {
-                android.util.Log.d(TAG, "Connectivity verdict from superseded session $forSessionId discarded")
-                return@launch
-            }
-            when (verdict) {
-                is ConnectivityDiagnostics.Verdict.Verified -> {
-                    VpnStateManager.setConnectivityDegraded(false)
-                    emitLog("Connectivity VERIFIED (public endpoint reachable through tunnel).")
+            synchronized(stopLock) {
+                if (!ownsStartup(forSessionId)) {
+                    android.util.Log.d(TAG, "Connectivity verdict from superseded session $forSessionId discarded")
+                    return@launch
                 }
-                else -> {
-                    // Degraded ≠ dead: the tunnel stays up. Preserve private/corporate
-                    // VPNs that intentionally cannot reach the public check endpoint.
-                    VpnStateManager.setConnectivityDegraded(true)
-                    emitLog("Connectivity DEGRADED: ${verdict::class.java.simpleName} - ${verdict}" )
-                    emitLog("Tunnel remains up; this is diagnostic only (private VPNs legitimately fail this check).")
+                when (verdict) {
+                    is ConnectivityDiagnostics.Verdict.Verified -> {
+                        VpnStateManager.setConnectivityDegraded(false)
+                        emitLog("Connectivity VERIFIED (public endpoint reachable through tunnel).")
+                    }
+                    else -> {
+                        // Degraded ≠ dead: the tunnel stays up. Preserve private/corporate
+                        // VPNs that intentionally cannot reach the public check endpoint.
+                        VpnStateManager.setConnectivityDegraded(true)
+                        emitLog("Connectivity DEGRADED: ${verdict::class.java.simpleName} - ${verdict}")
+                        emitLog("Tunnel remains up; this is diagnostic only (private VPNs legitimately fail this check).")
+                    }
                 }
             }
-        }
-    }
-
-    /**
-     * Waits for the teardown completion signal of [expectSessionId] (or any earlier
-     * session) up to [deadlineMs]. Used by establishSession to guarantee a prior
-     * session's native/FD teardown truly finished before a new TUN is built.
-     * Suspends (never blocks a thread); called from coroutines only.
-     */
-    private suspend fun awaitTeardownCompletion(deadlineMs: Long, expectSessionId: Long) {
-        if (stoppingSessionId == null && vpnInterface == null && coreTunFd == null) return
-        val done = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val job = serviceScope.launch {
-            VpnActionBus.teardownComplete.collect { completedSessionId ->
-                if (completedSessionId == expectSessionId) done.complete(Unit)
-            }
-        }
-        try {
-            val completed = withTimeoutOrNull(deadlineMs) { done.await() }
-            if (completed == null) {
-                emitLog("Teardown completion wait timed out after ${deadlineMs}ms for session $expectSessionId.")
-            } else {
-                emitLog("Teardown completion verified for session $expectSessionId.")
-            }
-        } finally {
-            job.cancel()
         }
     }
 
@@ -1399,25 +1413,33 @@ class HybridVpnService : VpnService() {
             .build()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (sessionId != forSessionId || isIntentionalDisconnect) return
-                val wasWaiting = networkRecoveryTracker.isWaitingForNetwork
-                when (networkRecoveryTracker.onNetworkAvailable(network.networkHandle)) {
-                    NetworkRecoveryTracker.RecoveryAction.RECONNECT -> {
-                        if (!wasWaiting && (System.currentTimeMillis() - networkMonitorStartedAtMs) < 500L) {
-                            return
+                synchronized(stopLock) {
+                    if (!ownsStartup(forSessionId) ||
+                        synchronized(networkMonitorLock) { networkCallback !== this }
+                    ) return
+                    val wasWaiting = networkRecoveryTracker.isWaitingForNetwork
+                    when (networkRecoveryTracker.onNetworkAvailable(network.networkHandle)) {
+                        NetworkRecoveryTracker.RecoveryAction.RECONNECT -> {
+                            if (!wasWaiting && (System.currentTimeMillis() - networkMonitorStartedAtMs) < 500L) {
+                                return
+                            }
+                            scheduleNetworkReconnect(forSessionId, network)
                         }
-                        scheduleNetworkReconnect(forSessionId, network)
+                        else -> Unit
                     }
-                    else -> Unit
                 }
             }
 
             override fun onLost(network: Network) {
-                if (sessionId != forSessionId || isIntentionalDisconnect) return
-                when (networkRecoveryTracker.onNetworkLost(network.networkHandle)) {
-                    NetworkRecoveryTracker.RecoveryAction.ENTER_WAITING -> enterWaitingForNetwork(forSessionId)
-                    NetworkRecoveryTracker.RecoveryAction.RECONNECT -> scheduleNetworkReconnect(forSessionId, null)
-                    NetworkRecoveryTracker.RecoveryAction.NONE -> Unit
+                synchronized(stopLock) {
+                    if (!ownsStartup(forSessionId) ||
+                        synchronized(networkMonitorLock) { networkCallback !== this }
+                    ) return
+                    when (networkRecoveryTracker.onNetworkLost(network.networkHandle)) {
+                        NetworkRecoveryTracker.RecoveryAction.ENTER_WAITING -> enterWaitingForNetwork(forSessionId)
+                        NetworkRecoveryTracker.RecoveryAction.RECONNECT -> scheduleNetworkReconnect(forSessionId, null)
+                        NetworkRecoveryTracker.RecoveryAction.NONE -> Unit
+                    }
                 }
             }
         }
@@ -1479,27 +1501,28 @@ class HybridVpnService : VpnService() {
             if (sinceLast < 3000L) {
                 delay(3000L - sinceLast)
             }
-            if (!isActive ||
-                sessionId != forSessionId ||
-                isIntentionalDisconnect ||
-                networkRecoveryTracker.isWaitingForNetwork
-            ) {
-                return@launch
+            synchronized(stopLock) {
+                if (!isActive ||
+                    !ownsStartup(forSessionId) ||
+                    networkRecoveryTracker.isWaitingForNetwork
+                ) {
+                    return@launch
+                }
+                val params = activeSessionParams ?: return@launch
+                lastAutoReconnectAtMs = System.currentTimeMillis()
+                runCatching {
+                    setUnderlyingNetworks(recoveredNetwork?.let { arrayOf(it) })
+                }
+                VpnStateManager.prepareForAutoReconnect()
+                VpnStateManager.setWaitingForNetwork(false)
+                emitLog("Underlying network recovered/changed — reconnecting tunnel...")
+                stopNetworkMonitor(cancelRecoveryJob = false)
+                launchSession(
+                    requestedProtocol = params.protocol.title,
+                    profileOverride = params.profile,
+                    isAutoReconnect = true
+                )
             }
-            val params = activeSessionParams ?: return@launch
-            lastAutoReconnectAtMs = System.currentTimeMillis()
-            runCatching {
-                setUnderlyingNetworks(recoveredNetwork?.let { arrayOf(it) })
-            }
-            VpnStateManager.prepareForAutoReconnect()
-            VpnStateManager.setWaitingForNetwork(false)
-            emitLog("Underlying network recovered/changed — reconnecting tunnel...")
-            stopNetworkMonitor(cancelRecoveryJob = false)
-            launchSession(
-                requestedProtocol = params.protocol.title,
-                profileOverride = params.profile,
-                isAutoReconnect = true
-            )
         }
     }
 
@@ -1507,8 +1530,9 @@ class HybridVpnService : VpnService() {
         reason: String = "unspecified",
         intentional: Boolean,
         startId: Int = -1,
-        isReconnectStop: Boolean = false
-    ) {
+        isReconnectStop: Boolean = false,
+        preserveFailure: Boolean = false
+    ): Unit = synchronized(stopLock) {
         val forSession = sessionId
         val preStopState = VpnStateManager.connectionState.value
         val effectiveReconnectStop = isReconnectStop || preStopState == ConnectionState.RECONNECTING
@@ -1524,12 +1548,16 @@ class HybridVpnService : VpnService() {
             Log.d(TAG, "stopAllEngines: service destroyed after session $forSession already terminal ($preStopState); skipping duplicate teardown")
             return
         }
-        synchronized(stopLock) {
-            if (stoppingSessionId == forSession && forSession != 0L) {
+        val finished = CompletableDeferred<Unit>()
+        val priorStop = synchronized(stopLock) {
+            if (sessionId != forSession || (stoppingSessionId == forSession && forSession != 0L)) {
                 Log.d(TAG, "stopAllEngines: teardown of session $forSession already in progress; duplicate request ignored ($reason)")
                 return
             }
             stoppingSessionId = forSession
+            val previous = stopJob
+            stopJob = finished
+            previous
         }
         stopReason = reason
         val stopStartMs = System.currentTimeMillis()
@@ -1550,7 +1578,7 @@ class HybridVpnService : VpnService() {
         // Immediately interrupt any blocking OpenConnect socket syscall (connect/TLS/read)
         // before launching the async teardown job.
         if (nativeLibLoaded) {
-            try { interruptOpenConnectNative() } catch (e: Throwable) { Log.w(TAG, "interruptOpenConnectNative failed", e) }
+            try { interruptOpenConnectNative(forSession) } catch (e: Throwable) { Log.w(TAG, "interruptOpenConnectNative failed", e) }
         }
 
         val targetTransitionState = VpnStopIntentGuard.resolveStopTransitionState(
@@ -1574,34 +1602,28 @@ class HybridVpnService : VpnService() {
         }
 
         val stopProtocol = currentConnectedProtocol
-        val wasXraySession = (stopProtocol == VpnProtocol.V2rayNG || stopProtocol == VpnProtocol.WireGuard) ||
-            V2RayManager.isRunning()
-        tunFdClaimedByCore = false
         currentConnectedProtocol = null
         sessionRoutingPolicy = null
         RoutingPolicyStatus.clearActive(forSession, intentional, reason)
+        val descriptors = takeTunnelDescriptors()
 
-        val fdToClose = coreTunFd
-        val pfdToClose = vpnInterface
-        coreTunFd = null
-        vpnInterface = null
-
-        stopJob = stopScope.launch {
-            try { stopOpenConnectNative() } catch (e: Throwable) { Log.e(TAG, "stopOpenConnectNative failed", e) }
-            if (wasXraySession) {
-                // Close Android's VPN ParcelFileDescriptor first to unblock Xray's TUN read loop,
-                // while keeping coreTunFd (the Os.dup'd fd passed to Xray) open until stopCore()
-                // finishes so the fd number cannot be reused under Xray.
-                try { pfdToClose?.close() } catch (_: Throwable) {}
-                try { V2RayManager.stopCore() } catch (e: Throwable) { Log.e(TAG, "V2Ray stop failed", e) }
-                try { fdToClose?.let { Os.close(it) } } catch (_: Throwable) {}
+        stopScope.launch {
+            priorStop?.join()
+            val openConnectStopped = !nativeLibLoaded || runCatching { stopOpenConnectNative(forSession) }.getOrDefault(false)
+            val releaseDescriptors: (() -> Unit)? = if (descriptors.first != null || descriptors.second != null) {
+                { closeTunnelDescriptors(descriptors) }
             } else {
-                try { V2RayManager.stopCore() } catch (e: Throwable) { Log.e(TAG, "V2Ray stop failed", e) }
-                try { fdToClose?.let { Os.close(it) } } catch (_: Throwable) {}
-                try { pfdToClose?.close() } catch (_: Throwable) {}
+                null
+            }
+            val xrayStopped = runCatching {
+                V2RayManager.stopCore(forSession, releaseDescriptors)
+            }.getOrDefault(false)
+            val released = openConnectStopped && xrayStopped
+            if (!released) {
+                emitLog("Native shutdown exceeded its deadline. Resources remain with the engine.")
             }
 
-            if (shouldApplyDisconnectVisualFloor && (forSession == sessionId || sessionId == 0L)) {
+            if (shouldApplyDisconnectVisualFloor && (forSession == sessionId && forSession == VpnStateManager.currentSessionId)) {
                 val teardownElapsedMs = SystemClock.elapsedRealtime() - teardownStartMs
                 if (teardownElapsedMs < 280L) {
                     delay(280L - teardownElapsedMs)
@@ -1612,7 +1634,7 @@ class HybridVpnService : VpnService() {
             // network binding, the broadcast "Ready" detailed-state). A stale
             // teardown from a SUPERSEDED session must not apply them while a
             // newer session is live -> gate by session like the stopSelf path.
-            if (forSession == sessionId || sessionId == 0L) {
+            if (forSession == sessionId && forSession == VpnStateManager.currentSessionId) {
                 try {
                     System.clearProperty("socksProxyHost"); System.clearProperty("socksProxyPort")
                     System.clearProperty("http.proxyHost"); System.clearProperty("http.proxyPort")
@@ -1626,12 +1648,16 @@ class HybridVpnService : VpnService() {
                 }
             }
 
-            if (forSession == sessionId || sessionId == 0L) {
+            if (forSession == sessionId && forSession == VpnStateManager.currentSessionId) {
                 VpnStateManager.clearIntentionalCancel()
                 if (!effectiveReconnectStop) {
-                    VpnStateManager.updateStateFromNative(0)
+                    if (!released) {
+                        VpnStateManager.updateStateFromNativeForSession(VpnStateManager.NATIVE_STOP_UNFINISHED, forSession)
+                    } else if (!preserveFailure) {
+                        VpnStateManager.updateStateFromNativeForSession(0, forSession)
+                    }
                     withContext(Dispatchers.Main) {
-                        if (forSession == sessionId || sessionId == 0L) {
+                        if (forSession == sessionId && forSession == VpnStateManager.currentSessionId) {
                             try {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -1651,20 +1677,25 @@ class HybridVpnService : VpnService() {
                     }
                 }
             }
-            val elapsedMs = System.currentTimeMillis() - stopStartMs
-            val safeReason = LogRedactor.redact(reason)
-            Log.d(TAG, "Teardown of session $forSession complete in ${elapsedMs}ms (reason=$safeReason).")
-            LogStore.append(
-                stopProtocol?.title ?: "OpenConnect",
-                "Teardown complete in ${elapsedMs}ms (reason=$safeReason)"
-            )
+            if (released) {
+                val elapsedMs = System.currentTimeMillis() - stopStartMs
+                val safeReason = LogRedactor.redact(reason)
+                Log.d(TAG, "Teardown of session $forSession complete in ${elapsedMs}ms (reason=$safeReason).")
+                LogStore.append(
+                    stopProtocol?.title ?: "OpenConnect",
+                    "Teardown complete in ${elapsedMs}ms (reason=$safeReason)"
+                )
+            }
+            if (released) VpnActionBus.teardownComplete.tryEmit(forSession)
+        }.invokeOnCompletion {
             synchronized(stopLock) {
                 if (stoppingSessionId == forSession) {
                     stoppingSessionId = null
                 }
             }
-            VpnActionBus.teardownComplete.tryEmit(forSession)
+            finished.complete(Unit)
         }
+        Unit
     }
 
     private fun replyToStateSyncRequest() {
@@ -1713,16 +1744,16 @@ class HybridVpnService : VpnService() {
         super.onDestroy()
     }
 
+    private external fun ensureNonblockingFdNative(fd: Int): Boolean
     private external fun configureOpenConnectNative(enableDtls: Boolean, dpdTimeout: Int)
-    private external fun startOpenConnectNative(serverAddress: String, username: String, password: String, vpnFileDescriptor: Int, sessionId: Long)
-    private external fun interruptOpenConnectNative()
-    private external fun stopOpenConnectNative()
+    private external fun startOpenConnectNative(serverAddress: String, username: String, password: String, caFile: String, sessionId: Long): Boolean
+    private external fun interruptOpenConnectNative(throughSessionId: Long)
+    private external fun stopOpenConnectNative(throughSessionId: Long): Boolean
 
-    private fun startOpenConnectPath(p: dev.rouzbeh.hybridvpn.data.local.VpnProfile) {
+    private fun startOpenConnectPath(p: dev.rouzbeh.hybridvpn.data.local.VpnProfile, forSessionId: Long) {
         if (!nativeLibLoaded) { 
             emitLog("FATAL: native lib unavailable") 
-            VpnStateManager.updateStateFromNative(3)
-            stopSelf()
+            failStartup(forSessionId)
             return 
         }
         val settings = SettingsRepository(applicationContext).also { it.syncRuntimeSettings() }
@@ -1730,6 +1761,18 @@ class HybridVpnService : VpnService() {
             enableDtls = settings.isOpenConnectDtlsEnabled(),
             dpdTimeout = settings.getOpenConnectDpdTimeout()
         )
-        startOpenConnectNative(p.serverAddress, p.username, p.password, -1, sessionId)
+        val caBundle = try {
+            AnyConnectTrust.writeCaBundle(cacheDir)
+        } catch (_: Exception) {
+            emitLog("Could not load Android certificate trust")
+            failStartup(forSessionId, VpnStateManager.CERTIFICATE_ERROR)
+            return
+        }
+        synchronized(stopLock) {
+            if (!ownsStartup(forSessionId)) return
+            if (!startOpenConnectNative(p.serverAddress, p.username, p.password, caBundle.absolutePath, forSessionId)) {
+                failStartup(forSessionId, VpnStateManager.NATIVE_STOP_UNFINISHED)
+            }
+        }
     }
 }

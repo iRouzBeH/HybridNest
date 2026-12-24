@@ -9,11 +9,6 @@ val SurfaceGlass = Color.White.copy(alpha = 0.035f) // Darkened slightly for bet
 
 val PrimaryCyan = Color(0xFF00F0FF)
 val PrimaryBlue = Color(0xFF0057FF)
-val AccentNeon = Color(0xFF39FF14)
-
-val VpnConnected = Color(0xFF00E676)
-val VpnDisconnected = Color(0xFF3A3F4C)
-val VpnConnecting = Color(0xFFFFC107)
 
 val TextPrimary = Color(0xFFFFFFFF)
 val TextSecondary = Color(0xFFA0A5B1)

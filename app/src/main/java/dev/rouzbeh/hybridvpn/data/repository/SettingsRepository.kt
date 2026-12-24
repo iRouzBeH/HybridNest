@@ -3,6 +3,11 @@ package dev.rouzbeh.hybridvpn.data.repository
 import android.content.Context
 import android.content.SharedPreferences
 import dev.rouzbeh.hybridvpn.core.routing.RoutingPolicy
+import dev.rouzbeh.hybridvpn.core.routing.SplitTunnelCommitResult
+import dev.rouzbeh.hybridvpn.core.routing.SplitTunnelKeyValueStore
+import dev.rouzbeh.hybridvpn.core.routing.SplitTunnelRepositoryEngine
+import dev.rouzbeh.hybridvpn.core.routing.SplitTunnelState
+import dev.rouzbeh.hybridvpn.core.routing.SplitTunnelTransaction
 import dev.rouzbeh.hybridvpn.core.utils.LogRedactor
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.V2raySettings
 import dev.rouzbeh.hybridvpn.feature.dashboard.SubscriptionHeaderMeta
@@ -24,55 +29,143 @@ class SettingsRepository(private val context: Context) {
         syncRuntimeSettings()
     }
 
-    // --- Per-App Routing Settings (Untouched) ---
+    // --- Per-App Routing & Split Tunneling Profile Settings ---
 
-    fun isPerAppEnabled(): Boolean = prefs.getBoolean(KEY_PER_APP_ENABLED, false)
-    fun setPerAppEnabled(enabled: Boolean) =
+    private val prefsSplitTunnelStore: SplitTunnelKeyValueStore = object : SplitTunnelKeyValueStore {
+        override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
+            prefs.getBoolean(key, defaultValue)
+
+        override fun getLong(key: String, defaultValue: Long): Long =
+            prefs.getLong(key, defaultValue)
+
+        override fun getString(key: String, defaultValue: String?): String? =
+            prefs.getString(key, defaultValue)
+
+        override fun getStringSet(key: String): Set<String> =
+            prefs.getStringSet(key, emptySet())?.toSet() ?: emptySet()
+
+        override fun contains(key: String): Boolean =
+            prefs.contains(key)
+
+        override fun commitTransaction(block: SplitTunnelTransaction.() -> Unit): Boolean {
+            val editor = prefs.edit()
+            val tx = object : SplitTunnelTransaction {
+                override fun putBoolean(key: String, value: Boolean) {
+                    editor.putBoolean(key, value)
+                }
+
+                override fun putLong(key: String, value: Long) {
+                    editor.putLong(key, value)
+                }
+
+                override fun putString(key: String, value: String) {
+                    editor.putString(key, value)
+                }
+
+                override fun putStringSet(key: String, values: Set<String>) {
+                    editor.putStringSet(key, HashSet(values))
+                }
+            }
+            tx.block()
+            return editor.commit()
+        }
+    }
+
+    private val splitTunnelEngine = SplitTunnelRepositoryEngine(
+        store = prefsSplitTunnelStore,
+        ownPackageName = context.packageName
+    )
+
+    fun migrateLegacySplitTunnelIfNeeded(): SplitTunnelState = synchronized(routingStateLock) {
+        splitTunnelEngine.migrateIfNeeded()
+    }
+
+    fun getSplitTunnelState(): SplitTunnelState = synchronized(routingStateLock) {
+        splitTunnelEngine.readState()
+    }
+
+    fun commitSplitTunnelState(newState: SplitTunnelState): SplitTunnelCommitResult =
+        synchronized(routingStateLock) {
+            splitTunnelEngine.commitState(newState)
+        }
+
+    fun isPerAppEnabled(): Boolean = synchronized(routingStateLock) {
+        splitTunnelEngine.snapshotRoutingPolicy().enabled
+    }
+
+    fun setPerAppEnabled(enabled: Boolean) = synchronized(routingStateLock) {
         prefs.edit().putBoolean(KEY_PER_APP_ENABLED, enabled).apply()
+    }
 
-    fun isBypassMode(): Boolean = prefs.getBoolean(KEY_BYPASS_MODE, false)
-    fun setBypassMode(enabled: Boolean) = prefs.edit().putBoolean(KEY_BYPASS_MODE, enabled).apply()
+    fun isBypassMode(): Boolean = synchronized(routingStateLock) {
+        val state = splitTunnelEngine.readState()
+        val effective = state.toEffectiveRoutingTuple()
+        if (state.isEnabled) {
+            effective.mode == RoutingPolicy.Mode.BYPASS
+        } else {
+            state.activeProfile?.mode == RoutingPolicy.Mode.BYPASS ||
+                prefs.getBoolean(KEY_BYPASS_MODE, false)
+        }
+    }
 
-    fun getSelectedApps(): Set<String> =
-        prefs.getStringSet(KEY_SELECTED_APPS, emptySet()) ?: emptySet()
+    fun setBypassMode(enabled: Boolean) = synchronized(routingStateLock) {
+        prefs.edit().putBoolean(KEY_BYPASS_MODE, enabled).apply()
+    }
 
-    fun setSelectedApps(packageNames: Set<String>) =
-        prefs.edit().putStringSet(KEY_SELECTED_APPS, packageNames).apply()
+    fun getSelectedApps(): Set<String> = synchronized(routingStateLock) {
+        val state = splitTunnelEngine.readState()
+        state.activeProfile?.packages
+            ?: state.legacyRecovery?.packages
+            ?: (prefs.getStringSet(KEY_SELECTED_APPS, emptySet())?.toSet() ?: emptySet())
+    }
+
+    fun setSelectedApps(packageNames: Set<String>) = synchronized(routingStateLock) {
+        prefs.edit().putStringSet(KEY_SELECTED_APPS, HashSet(packageNames)).apply()
+    }
 
     /**
      * Monotonic policy revision, bumped on every routing-affecting change.
      * Survives process restarts; establishes session identity for the policy
      * snapshot captured at each connection start.
      */
-    fun getRoutingRevision(): Long = prefs.getLong(KEY_ROUTING_REVISION, 0L)
+    fun getRoutingRevision(): Long = synchronized(routingStateLock) {
+        prefs.getLong(KEY_ROUTING_REVISION, 0L)
+    }
 
-    fun snapshotRoutingPolicy(): RoutingPolicy =
-        RoutingPolicy(
-            enabled = isPerAppEnabled(),
-            mode = if (isBypassMode()) RoutingPolicy.Mode.BYPASS else RoutingPolicy.Mode.ALLOW,
-            packages = getSelectedApps(),
-            revision = getRoutingRevision()
-        )
+    fun snapshotRoutingPolicy(): RoutingPolicy = synchronized(routingStateLock) {
+        splitTunnelEngine.snapshotRoutingPolicy()
+    }
 
     private fun bumpRevisionInternal(editor: SharedPreferences.Editor) {
-        val next = getRoutingRevision() + 1
+        val next = prefs.getLong(KEY_ROUTING_REVISION, 0L) + 1
         editor.putLong(KEY_ROUTING_REVISION, next)
     }
 
     fun bumpRoutingRevision() {
-        prefs.edit().let { bumpRevisionInternal(it); it.apply() }
+        synchronized(routingStateLock) {
+            prefs.edit().let { bumpRevisionInternal(it); it.apply() }
+        }
     }
 
     fun setPerAppEnabledAndBump(enabled: Boolean) {
-        prefs.edit().let { bumpRevisionInternal(it); it.putBoolean(KEY_PER_APP_ENABLED, enabled).apply() }
+        synchronized(routingStateLock) {
+            prefs.edit().let { bumpRevisionInternal(it); it.putBoolean(KEY_PER_APP_ENABLED, enabled).apply() }
+        }
     }
 
     fun setBypassModeAndBump(enabled: Boolean) {
-        prefs.edit().let { bumpRevisionInternal(it); it.putBoolean(KEY_BYPASS_MODE, enabled).apply() }
+        synchronized(routingStateLock) {
+            prefs.edit().let { bumpRevisionInternal(it); it.putBoolean(KEY_BYPASS_MODE, enabled).apply() }
+        }
     }
 
     fun setSelectedAppsAndBump(packageNames: Set<String>) {
-        prefs.edit().let { bumpRevisionInternal(it); it.putStringSet(KEY_SELECTED_APPS, packageNames).apply() }
+        synchronized(routingStateLock) {
+            prefs.edit().let {
+                bumpRevisionInternal(it)
+                it.putStringSet(KEY_SELECTED_APPS, HashSet(packageNames)).apply()
+            }
+        }
     }
 
     // --- AnyConnect (OpenConnect) Settings ---
@@ -708,10 +801,12 @@ class SettingsRepository(private val context: Context) {
             return asciiDomain
         }
 
-        private const val KEY_PER_APP_ENABLED = "per_app_enabled"
-        private const val KEY_BYPASS_MODE = "bypass_mode"
-        private const val KEY_SELECTED_APPS = "selected_apps"
-        private const val KEY_ROUTING_REVISION = "routing_revision"
+        private val routingStateLock = Any()
+
+        private const val KEY_PER_APP_ENABLED = SplitTunnelRepositoryEngine.KEY_PER_APP_ENABLED
+        private const val KEY_BYPASS_MODE = SplitTunnelRepositoryEngine.KEY_BYPASS_MODE
+        private const val KEY_SELECTED_APPS = SplitTunnelRepositoryEngine.KEY_SELECTED_APPS
+        private const val KEY_ROUTING_REVISION = SplitTunnelRepositoryEngine.KEY_ROUTING_REVISION
 
         // Protocol & Server Persistence
         private const val KEY_LAST_SELECTED_PROTOCOL = "last_selected_protocol"

@@ -11,6 +11,8 @@
 #include <chrono>
 #include <sys/socket.h>
 #include <openconnect.h>
+#include "anyconnect_trust.h"
+#include "owned_tun_descriptor.h"
 #include <unistd.h>
 #include <stdarg.h>
 #include <cstring>
@@ -37,10 +39,12 @@ struct vpn_state {
     bool finished = false;
     jlong session_id = 0L;
     std::string server;
+    std::string ca_file;
+    bool certificate_rejected = false;
     std::string user;
     std::string pass;
     jobject service_obj = nullptr;
-    std::vector<int> protected_fds;
+    std::vector<TrackedSocketFd> protected_fds;
     bool enable_dtls = true;
     int dpd_timeout = 300;
 };
@@ -49,6 +53,7 @@ static std::atomic<bool> g_enable_dtls{true};
 static std::atomic<int> g_dpd_timeout{300};
 
 static std::mutex g_state_mtx;
+static std::mutex g_lifecycle_mtx;
 static std::shared_ptr<vpn_state> g_active_vpn;
 static std::thread g_vpn_thread;
 
@@ -58,13 +63,9 @@ static bool strcasecmp_equal(const char *s1, const char *s2) {
     return strcasecmp(s1, s2) == 0;
 }
 
-static void shutdown_tracked_socket(int fd) {
-    if (fd < 0) return;
-    int sock_type = 0;
-    socklen_t optlen = sizeof(sock_type);
-    if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &optlen) == 0) {
-        int r = ::shutdown(fd, SHUT_RDWR);
-        LOGI("Force-shutdown OpenConnect socket fd=%d -> %d", fd, r);
+static void shutdown_tracked_socket(const TrackedSocketFd &entry) {
+    if (shutdown_if_same_socket(entry)) {
+        LOGI("Force-shutdown OpenConnect socket fd=%d", entry.fd);
     }
 }
 
@@ -78,9 +79,9 @@ static void signal_stop_on_state(const std::shared_ptr<vpn_state> &state) {
         ssize_t ignored = ::write(state->cancel_fd, "x", 1);
         (void) ignored;
     }
-    for (int fd : state->protected_fds) {
-        if (fd >= 0 && fd != state->cancel_fd && fd != state->tun_fd) {
-            shutdown_tracked_socket(fd);
+    for (const TrackedSocketFd &entry : state->protected_fds) {
+        if (entry.fd >= 0 && entry.fd != state->cancel_fd && entry.fd != state->tun_fd) {
+            shutdown_tracked_socket(entry);
         }
     }
     state->protected_fds.clear();
@@ -105,36 +106,40 @@ void update_kotlin_state(JNIEnv *env, int state_code, jlong session_id = 0L) {
     }
 }
 
-// Callback for handling certificate validation
-static int on_validate_peer_cert(void *privdata, const char *reason) {
-    vpn_state *state = static_cast<vpn_state *>(privdata);
-    if (state) {
-        std::lock_guard<std::mutex> lock(state->mtx);
-        if (state->should_stop) {
-            LOGI("Peer certificate validation aborted due to stop request");
-            return -1;
-        }
-    }
-    LOGI("Peer certificate validation (automatically accepting): %s", reason ? reason : "unknown");
-    return 0; // 0 = accept
+static constexpr int CERTIFICATE_ERROR = 4;
+
+static int on_validate_peer_cert(void *privdata, const char *) {
+    auto *state = static_cast<vpn_state *>(privdata);
+    LOGE("Server certificate verification failed");
+    return state ? reject_anyconnect_certificate(state->certificate_rejected) : -1;
 }
 
 static void on_protect_socket(void *privdata, int fd) {
     vpn_state *state = static_cast<vpn_state *>(privdata);
     if (!state) return;
 
+    TrackedSocketFd tracked{};
+    const bool has_identity = capture_socket_identity(fd, tracked);
+
     jobject service_obj = nullptr;
     {
         std::lock_guard<std::mutex> lock(state->mtx);
         if (state->should_stop) {
             LOGI("on_protect_socket(fd=%d) called after stop requested; shutting down immediately", fd);
-            shutdown_tracked_socket(fd);
+            if (has_identity) shutdown_tracked_socket(tracked);
             return;
         }
-        if (fd >= 0 &&
-            std::find(state->protected_fds.begin(), state->protected_fds.end(), fd) ==
-            state->protected_fds.end()) {
-            state->protected_fds.push_back(fd);
+        if (has_identity) {
+            auto existing = std::find_if(
+                    state->protected_fds.begin(),
+                    state->protected_fds.end(),
+                    [fd](const TrackedSocketFd &item) { return item.fd == fd; }
+            );
+            if (existing != state->protected_fds.end()) {
+                *existing = tracked;
+            } else {
+                state->protected_fds.push_back(tracked);
+            }
         }
         if (!state->service_obj) return;
         service_obj = state->service_obj;
@@ -180,7 +185,7 @@ static void on_protect_socket(void *privdata, int fd) {
         std::lock_guard<std::mutex> lock(state->mtx);
         if (state->should_stop) {
             LOGI("Stop requested during protectSocket(fd=%d); shutting down immediately", fd);
-            shutdown_tracked_socket(fd);
+            if (has_identity) shutdown_tracked_socket(tracked);
         }
     }
 }
@@ -195,12 +200,11 @@ static int on_write_new_config(void *privdata, const char *buf, int buflen) {
 static int on_process_auth_form(void *privdata, struct oc_auth_form *form) {
     try {
         vpn_state *state = static_cast<vpn_state *>(privdata);
-        if (!state || !form) return -1;
+        if (!state || !form || state->certificate_rejected) return -1;
 
         struct oc_form_opt *opt;
 
-        LOGI("Processing auth form: %s (%s)", form->banner ? form->banner : "",
-             form->message ? form->message : "");
+        LOGI("Processing authentication form");
 
         std::string user, pass;
         {
@@ -221,18 +225,18 @@ static int on_process_auth_form(void *privdata, struct oc_auth_form *form) {
                  strcasecmp_equal(opt->name, "user") ||
                  strcasecmp_equal(opt->name, "login") ||
                  strcasecmp_equal(opt->name, "auth_user"))) {
-                LOGI("Injecting username into option: %s", opt->name);
+                LOGI("Submitting username field");
                 openconnect_set_option_value(opt, user.c_str());
             } else if (opt->type == OC_FORM_OPT_PASSWORD &&
                        (strcasecmp_equal(opt->name, "password") ||
                         strcasecmp_equal(opt->name, "pass") ||
                         strcasecmp_equal(opt->name, "auth_pass"))) {
-                LOGI("Injecting password into option: %s", opt->name);
+                LOGI("Submitting password field");
                 openconnect_set_option_value(opt, pass.c_str());
             }
         }
-    } catch (const std::exception &e) {
-        LOGE("Exception in on_process_auth_form: %s", e.what());
+    } catch (const std::exception &) {
+        LOGE("Exception in on_process_auth_form");
     } catch (...) {
         LOGE("Unknown exception in on_process_auth_form");
     }
@@ -297,6 +301,16 @@ static void redact_secrets_in_place(char *line) {
     }
 }
 
+static void redact_profile_value(std::string &message, const std::string &value) {
+    if (value.empty()) return;
+    constexpr const char *replacement = "<redacted>";
+    size_t cursor = 0;
+    while ((cursor = message.find(value, cursor)) != std::string::npos) {
+        message.replace(cursor, value.size(), replacement);
+        cursor += std::strlen(replacement);
+    }
+}
+
 static void on_progress(void *privdata, int level, const char *fmt, ...) {
     va_list args;
     char buf[1024];
@@ -304,7 +318,14 @@ static void on_progress(void *privdata, int level, const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
     redact_secrets_in_place(buf);
-    LOGI("OpenConnect [%d]: %s", level, buf);
+    std::string message(buf);
+    if (auto *state = static_cast<vpn_state *>(privdata)) {
+        // Upstream progress can repeat the original URL, username, or password.
+        redact_profile_value(message, state->server);
+        redact_profile_value(message, state->user);
+        redact_profile_value(message, state->pass);
+    }
+    LOGI("OpenConnect [%d]: %s", level, message.c_str());
 }
 
 void vpn_thread_func(std::shared_ptr<vpn_state> state) {
@@ -319,8 +340,8 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
 
     const jlong session_id = state->session_id;
     struct openconnect_info *vpninfo = nullptr;
-    LOGI("VPN background thread started for server: %s (session=%lld)",
-         state->server.c_str(), (long long) session_id);
+    OwnedTunDescriptor owned_tun;
+    LOGI("VPN background thread started (session=%lld)", (long long) session_id);
 
     if (is_stop_requested(state)) {
         LOGI("Stop already requested before OpenConnect init (session=%lld)", (long long) session_id);
@@ -345,6 +366,13 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
         goto thread_cleanup;
     }
 
+    if (!configure_android_trust(vpninfo, state->ca_file.c_str())) {
+        LOGE("Could not configure Android certificate trust");
+        openconnect_vpninfo_free(vpninfo);
+        if (!is_stop_requested(state)) update_kotlin_state(env, CERTIFICATE_ERROR, session_id);
+        goto thread_cleanup;
+    }
+
     openconnect_set_protect_socket_handler(vpninfo, on_protect_socket);
 
     {
@@ -364,7 +392,7 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
 
     // Set hostname/URL
     if (openconnect_parse_url(vpninfo, state->server.c_str())) {
-        LOGE("Failed to parse server URL: %s", state->server.c_str());
+        LOGE("Failed to parse server URL");
         if (!is_stop_requested(state)) {
             update_kotlin_state(env, 3, session_id); // ERROR
         }
@@ -378,7 +406,7 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
             LOGI("openconnect_obtain_cookie interrupted by stop/cancel (session=%lld)", (long long) session_id);
         } else {
             LOGE("Failed to obtain cookie (Authentication failed)");
-            update_kotlin_state(env, 3, session_id); // ERROR
+            update_kotlin_state(env, state->certificate_rejected ? CERTIFICATE_ERROR : 3, session_id);
         }
         goto cleanup;
     }
@@ -403,7 +431,7 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
             LOGI("openconnect_make_cstp_connection interrupted by stop/cancel (session=%lld)", (long long) session_id);
         } else {
             LOGE("Failed to make CSTP connection");
-            update_kotlin_state(env, 3, session_id); // ERROR
+            update_kotlin_state(env, state->certificate_rejected ? CERTIFICATE_ERROR : 3, session_id);
         }
         goto cleanup;
     }
@@ -456,56 +484,32 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
                 service_obj = state->service_obj;
             }
 
-            jclass svc_cls = service_obj ? env->GetObjectClass(service_obj) : nullptr;
-            if (svc_cls) {
-                jmethodID mid = env->GetMethodID(svc_cls, "establishTunNative",
-                                                 "(Ljava/lang/String;Ljava/lang/String;)I");
+            jclass svc_cls = (service_obj && j_ip && j_dns) ? env->GetObjectClass(service_obj) : nullptr;
+            const auto mid = svc_cls ? env->GetMethodID(svc_cls, "establishTunNative",
+                "(Ljava/lang/String;Ljava/lang/String;J)I") : nullptr;
+            const auto new_fd = mid ? env->CallIntMethod(service_obj, mid, j_ip, j_dns, session_id) : -1;
+            const bool failed = env->ExceptionCheck();
+            if (failed) env->ExceptionClear();
+            if (svc_cls) env->DeleteLocalRef(svc_cls);
+            if (j_ip) env->DeleteLocalRef(j_ip);
+            if (j_dns) env->DeleteLocalRef(j_dns);
 
-                if (mid) {
-                    int new_fd = env->CallIntMethod(service_obj, mid, j_ip, j_dns);
-                    if (env->ExceptionCheck()) {
-                        env->ExceptionDescribe();
-                        env->ExceptionClear();
-                        LOGE("Exception in establishTunNative");
-                        env->DeleteLocalRef(j_ip);
-                        env->DeleteLocalRef(j_dns);
-                        env->DeleteLocalRef(svc_cls);
-                        if (!is_stop_requested(state)) {
-                            update_kotlin_state(env, 3, session_id); // ERROR
-                        }
-                        goto cleanup;
-                    }
-                    if (new_fd != -1) {
-                        LOGI("Received new FD from Kotlin: %d", new_fd);
-                        {
-                            std::lock_guard<std::mutex> lock(state->mtx);
-                            state->tun_fd = new_fd;
-                        }
-                        openconnect_setup_tun_fd(vpninfo, new_fd);
-                    } else {
-                        LOGE("Failed to establish TUN via Kotlin callback");
-                        env->DeleteLocalRef(j_ip);
-                        env->DeleteLocalRef(j_dns);
-                        env->DeleteLocalRef(svc_cls);
-                        if (!is_stop_requested(state)) {
-                            update_kotlin_state(env, 3, session_id); // ERROR
-                        }
-                        goto cleanup;
-                    }
-                } else {
-                    LOGE("Failed to find establishTunNative method");
-                    env->DeleteLocalRef(j_ip);
-                    env->DeleteLocalRef(j_dns);
-                    env->DeleteLocalRef(svc_cls);
-                    if (!is_stop_requested(state)) {
-                        update_kotlin_state(env, 3, session_id); // ERROR
-                    }
-                    goto cleanup;
-                }
-                env->DeleteLocalRef(svc_cls);
+            if (failed || new_fd < 0) {
+                LOGE("Failed to establish TUN via Kotlin callback");
+                if (!is_stop_requested(state)) update_kotlin_state(env, 3, session_id);
+                goto cleanup;
             }
-            env->DeleteLocalRef(j_ip);
-            env->DeleteLocalRef(j_dns);
+
+            owned_tun.reset(new_fd);
+            if (openconnect_setup_tun_fd(vpninfo, new_fd)) {
+                LOGE("OpenConnect could not attach the TUN descriptor");
+                if (!is_stop_requested(state)) update_kotlin_state(env, 3, session_id);
+                goto cleanup;
+            }
+            {
+                std::lock_guard<std::mutex> lock(state->mtx);
+                state->tun_fd = new_fd;
+            }
         } else {
             LOGE("Failed to get IP info from OpenConnect");
             if (!is_stop_requested(state)) {
@@ -529,6 +533,8 @@ void vpn_thread_func(std::shared_ptr<vpn_state> state) {
                 // Intentional disconnect/cancel: Kotlin's stopAllEngines owns the
                 // DISCONNECTING/CANCELING -> DISCONNECTED transition and its timing.
                 LOGI("Main loop exited due to intentional stop (ret=%d, session=%lld)", ret, (long long) session_id);
+            } else if (state->certificate_rejected) {
+                update_kotlin_state(env, CERTIFICATE_ERROR, session_id);
             } else if (ret < 0) {
                 LOGE("Main loop encountered an error: %d", ret);
                 update_kotlin_state(env, 3, session_id); // ERROR
@@ -551,6 +557,8 @@ cleanup:
             openconnect_vpninfo_free(state->vpninfo);
             state->vpninfo = nullptr;
         }
+        state->tun_fd = -1;
+        owned_tun.reset();
     }
 
 thread_cleanup:
@@ -579,62 +587,74 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_vpnStateManagerClass = reinterpret_cast<jclass>(env->NewGlobalRef(localClass));
         g_updateStateMethodID = env->GetStaticMethodID(g_vpnStateManagerClass,
                                                        "updateStateFromNative", "(I)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
         g_updateStateForSessionMethodID = env->GetStaticMethodID(g_vpnStateManagerClass,
                                                              "updateStateFromNativeForSession", "(IJ)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(localClass);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
     }
     return JNI_VERSION_1_6;
 }
 
-static void interrupt_active_openconnect() {
+static void interrupt_active_openconnect(jlong through_session) {
     std::shared_ptr<vpn_state> current;
     {
         std::lock_guard<std::mutex> lock(g_state_mtx);
         current = g_active_vpn;
     }
-    if (current) {
+    if (current && current->session_id <= through_session) {
         LOGI("JNI: interrupt_active_openconnect signaling session %lld", (long long) current->session_id);
         signal_stop_on_state(current);
     }
 }
 
-static void perform_stop_openconnect() {
+static bool perform_stop_openconnect(JNIEnv *env, jlong through_session) {
     LOGI("JNI: perform_stop_openconnect requested");
+    std::lock_guard<std::mutex> lifecycle(g_lifecycle_mtx);
     std::shared_ptr<vpn_state> current;
     {
         std::lock_guard<std::mutex> lock(g_state_mtx);
         current = g_active_vpn;
     }
-    if (current) {
-        signal_stop_on_state(current);
+    if (!current || current->session_id > through_session) return true;
+    signal_stop_on_state(current);
+    {
         std::unique_lock<std::mutex> state_lock(current->mtx);
-        bool exited = current->cv.wait_for(
+        if (!current->cv.wait_for(
                 state_lock,
                 std::chrono::milliseconds(1500),
                 [&current] { return current->finished; }
-        );
-        state_lock.unlock();
-
-        std::lock_guard<std::mutex> lock(g_state_mtx);
-        if (g_vpn_thread.joinable()) {
-            if (exited) {
-                LOGI("JNI: Joining native OpenConnect thread (session=%lld)...", (long long) current->session_id);
-                g_vpn_thread.join();
-                LOGI("JNI: Native OpenConnect thread joined successfully");
-            } else {
-                LOGI("JNI: OpenConnect thread (session=%lld) still blocked after 1500ms; detaching so teardown completes immediately",
-                     (long long) current->session_id);
-                g_vpn_thread.detach();
-            }
-        }
-        if (g_active_vpn == current) {
-            g_active_vpn.reset();
-        }
-    } else {
-        std::lock_guard<std::mutex> lock(g_state_mtx);
-        if (g_vpn_thread.joinable()) {
-            g_vpn_thread.detach();
+        )) {
+            LOGE("OpenConnect shutdown timed out (session=%lld)", (long long) current->session_id);
+            return false;
         }
     }
+    if (g_vpn_thread.joinable()) {
+        LOGI("JNI: Joining native OpenConnect thread (session=%lld)...", (long long) current->session_id);
+        g_vpn_thread.join();
+        LOGI("JNI: Native OpenConnect thread joined successfully");
+    }
+    // Covers the AttachCurrentThread failure path where the worker never reached thread_cleanup.
+    if (current->service_obj && env) {
+        env->DeleteGlobalRef(current->service_obj);
+        current->service_obj = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_state_mtx);
+    if (g_active_vpn == current) {
+        g_active_vpn.reset();
+    }
+    return true;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_ensureNonblockingFdNative(
+        JNIEnv *,
+        jobject,
+        jint fd) {
+    return ensure_nonblocking_fd(fd) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -653,19 +673,26 @@ Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_configureOpenConnectNative(
 }
 
 extern "C"
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_startOpenConnectNative(
         JNIEnv *env,
         jobject thiz,
         jstring server_address,
         jstring username,
         jstring password,
-        jint vpn_file_descriptor,
+        jstring ca_file,
         jlong session_id) {
+    std::unique_lock<std::mutex> lifecycle(g_lifecycle_mtx, std::try_to_lock);
+    if (!lifecycle.owns_lock()) return JNI_FALSE;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mtx);
+        if (g_active_vpn) return JNI_FALSE;
+    }
 
     const char *native_server = env->GetStringUTFChars(server_address, nullptr);
     const char *native_user = env->GetStringUTFChars(username, nullptr);
     const char *native_pass = env->GetStringUTFChars(password, nullptr);
+    const char *native_ca = env->GetStringUTFChars(ca_file, nullptr);
 
     LOGI("JNI: startOpenConnectNative called (sessionId=%lld)", (long long)session_id);
 
@@ -673,7 +700,7 @@ Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_startOpenConnectNative(
     new_state->server = native_server ? native_server : "";
     new_state->user = native_user ? native_user : "";
     new_state->pass = native_pass ? native_pass : "";
-    new_state->tun_fd = vpn_file_descriptor;
+    new_state->ca_file = native_ca ? native_ca : "";
     new_state->session_id = session_id;
     new_state->service_obj = env->NewGlobalRef(thiz);
     new_state->enable_dtls = g_enable_dtls.load();
@@ -682,29 +709,35 @@ Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_startOpenConnectNative(
     if (native_server) env->ReleaseStringUTFChars(server_address, native_server);
     if (native_user) env->ReleaseStringUTFChars(username, native_user);
     if (native_pass) env->ReleaseStringUTFChars(password, native_pass);
+    if (native_ca) env->ReleaseStringUTFChars(ca_file, native_ca);
 
-    // Ensure any previous session is signaled and cleaned up before starting a new one
-    perform_stop_openconnect();
-
-    {
+    if (!new_state->service_obj) return JNI_FALSE;
+    try {
         std::lock_guard<std::mutex> lock(g_state_mtx);
-        g_active_vpn = new_state;
         g_vpn_thread = std::thread(vpn_thread_func, new_state);
+        g_active_vpn = new_state;
+    } catch (const std::exception &) {
+        env->DeleteGlobalRef(new_state->service_obj);
+        new_state->service_obj = nullptr;
+        return JNI_FALSE;
     }
+    return JNI_TRUE;
 }
 
 extern "C"
 JNIEXPORT void JNICALL
 Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_interruptOpenConnectNative(JNIEnv *env,
-                                                                               jobject thiz) {
-    interrupt_active_openconnect();
+                                                                               jobject thiz,
+                                                                               jlong through_session) {
+    interrupt_active_openconnect(through_session);
 }
 
 extern "C"
-JNIEXPORT void JNICALL
+JNIEXPORT jboolean JNICALL
 Java_dev_rouzbeh_hybridvpn_service_HybridVpnService_stopOpenConnectNative(JNIEnv *env,
-                                                                          jobject thiz) {
-    perform_stop_openconnect();
+                                                                          jobject thiz,
+                                                                          jlong through_session) {
+    return perform_stop_openconnect(env, through_session) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C"
@@ -723,5 +756,5 @@ extern "C"
 JNIEXPORT void JNICALL
 Java_dev_rouzbeh_hybridvpn_core_vpn_OpenConnectManager_stopTunnel(JNIEnv *env, jobject thiz) {
     LOGI("JNI: stopTunnel requested via OpenConnectManager");
-    perform_stop_openconnect();
+    perform_stop_openconnect(env, INT64_MAX);
 }

@@ -6,18 +6,27 @@ import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import dev.rouzbeh.hybridvpn.core.vpn.v2ray.removeLegacyXrayConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class HybridVpnApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         initCrashAndExitDiagnostics(this)
+        CoroutineScope(Dispatchers.IO).launch {
+            if (!runCatching { removeLegacyXrayConfig(cacheDir) }.getOrDefault(false)) {
+                Log.w("HybridNest", "Could not remove legacy Xray configuration cache")
+            }
+        }
     }
 
     companion object {
         fun initCrashAndExitDiagnostics(context: Context) {
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { t, e ->
-                try { Log.e("HybridNest-Crash", "FATAL on thread ${t.name}", e) } catch (_: Throwable) { }
+                try { Log.e("HybridNest-Crash", "Uncaught exception (${e.javaClass.simpleName})") } catch (_: Throwable) { }
                 previous?.uncaughtException(t, e)
             }
 
@@ -46,7 +55,7 @@ class HybridVpnApplication : Application() {
                         ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INIT_FAILURE"
                         else -> "OTHER(${info.reason})"
                     }
-                    log("ExitInfo ts=${info.timestamp} reason=$reason importance=${info.importance} desc=${info.description}")
+                    log("ExitInfo ts=${info.timestamp} reason=$reason importance=${info.importance}")
                 }
                 prefs.edit().putLong("last_ts", newest).apply()
             } catch (_: Throwable) { }

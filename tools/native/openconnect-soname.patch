@@ -1,0 +1,5 @@
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -153 +153 @@
+-libopenconnect_la_LDFLAGS = $(LT_VER_ARG) @APIMAJOR@:@APIMINOR@ -no-undefined
++libopenconnect_la_LDFLAGS = -avoid-version -no-undefined

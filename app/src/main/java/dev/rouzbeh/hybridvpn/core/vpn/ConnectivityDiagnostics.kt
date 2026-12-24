@@ -79,7 +79,7 @@ object ConnectivityDiagnostics {
         probeUrl: String = CHECK_URL,
         onLog: (String) -> Unit,
     ): Verdict = withContext(Dispatchers.IO) {
-        if (ENABLED) logNetworkDiagnostics(context, sessionId, onLog)
+        if (ENABLED) logNetworkDiagnostics(context, sessionId, proxy, onLog)
         runCheckInternal(
             sessionId = sessionId,
             budgetMs = budgetMs,
@@ -233,7 +233,7 @@ object ConnectivityDiagnostics {
      * tunnel (interface, DNS servers, routes, MTU), capabilities and Private DNS
      * visibility. Uses only public Android APIs.
      */
-    private fun logNetworkDiagnostics(context: Context, sessionId: Long, onLog: (String) -> Unit) {
+    private fun logNetworkDiagnostics(context: Context, sessionId: Long, proxy: Proxy, onLog: (String) -> Unit) {
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val networks = cm.allNetworks // deprecated in 31; acceptable for diagnostics
@@ -276,12 +276,11 @@ object ConnectivityDiagnostics {
                     (privateDns ?: "opportunistic/unset (pre-P)")
             )
 
-            // Explicit resolution bound to the VPN network vs default resolution.
-            try {
-                val vpnResolved = vpnNetwork.getAllByName(CHECK_HOST)
-                onLog("[$sessionId] diag: getAllByName on VPN network -> ${vpnResolved.joinToString()}")
-            } catch (e: Exception) {
-                onLog("[$sessionId] diag: getAllByName on VPN network FAILED: ${e.message}")
+            // Explicit resolution bound to the VPN network applies only to direct/OpenConnect mode
+            // where the app itself routes inside the TUN. In proxied mode (v2rayNG/WireGuard), the
+            // app is excluded from the Xray TUN to prevent routing loops and verifies via local proxy.
+            runVpnNetworkDnsDiagnostic(sessionId, proxy, onLog) { host ->
+                vpnNetwork.getAllByName(host)
             }
 
             // Underlying (physical) network for cross-reference.
@@ -304,9 +303,30 @@ object ConnectivityDiagnostics {
             // Which network would the default HTTP check use?
             val defaultNet = cm.activeNetwork
             val usesVpn = defaultNet == vpnNetwork
-            onLog("[$sessionId] diag: activeNetwork is VPN network: $usesVpn (http check uses default resolver path)")
+            val resolverNote = if (isProxied(proxy)) "http check uses local proxy" else "http check uses default resolver path"
+            onLog("[$sessionId] diag: activeNetwork is VPN network: $usesVpn ($resolverNote)")
         } catch (e: Exception) {
             onLog("[$sessionId] diag: network diagnostics unavailable: ${e.message}")
         }
+    }
+
+    /**
+     * Runs a DNS lookup bound to the VPN [android.net.Network] only when [proxy] is direct.
+     * Returns `true` if the lookup executed, or `false` if skipped in proxied mode.
+     */
+    internal fun runVpnNetworkDnsDiagnostic(
+        sessionId: Long,
+        proxy: Proxy,
+        onLog: (String) -> Unit,
+        resolveHost: (String) -> Array<InetAddress>
+    ): Boolean {
+        if (isProxied(proxy)) return false
+        try {
+            val vpnResolved = resolveHost(CHECK_HOST)
+            onLog("[$sessionId] diag: getAllByName on VPN network -> ${vpnResolved.joinToString()}")
+        } catch (e: Exception) {
+            onLog("[$sessionId] diag: getAllByName on VPN network FAILED: ${e.message}")
+        }
+        return true
     }
 }

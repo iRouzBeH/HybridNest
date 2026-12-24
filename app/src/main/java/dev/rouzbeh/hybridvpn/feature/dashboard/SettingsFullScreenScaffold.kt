@@ -1,5 +1,9 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import dev.rouzbeh.hybridvpn.core.designsystem.hybridTactileClickable
+import dev.rouzbeh.hybridvpn.core.designsystem.SoraFamily
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -367,7 +371,7 @@ fun SettingsToggleRow(
             .alpha(if (enabled) 1f else 0.55f)
             .clip(RoundedCornerShape(14.dp))
             .background(Color.White.copy(alpha = 0.03f))
-            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -395,7 +399,7 @@ fun SettingsToggleRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             enabled = enabled,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = accentColor,

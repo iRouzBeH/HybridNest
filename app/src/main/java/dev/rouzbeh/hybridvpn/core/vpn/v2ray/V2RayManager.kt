@@ -3,26 +3,27 @@ package dev.rouzbeh.hybridvpn.core.vpn.v2ray
 import android.content.Context
 import android.util.Log
 import dev.rouzbeh.hybridvpn.data.repository.SettingsValidator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.withTimeoutOrNull
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
 import org.json.JSONObject
-import java.io.File
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 object V2RayManager {
     private const val TAG = "V2RayManager"
-    private val running = AtomicBoolean(false)
-    @Volatile private var envInitialized = false
 
     private val coreExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "xray-core-thread").apply { isDaemon = false }
     }
 
-    @Volatile private var coreController: CoreController? = null
+    private val sessions = XraySessionQueue(coreExecutor)
 
-    fun isRunning(): Boolean = running.get()
+    fun isRunning(): Boolean = sessions.ownsSession()
+
+    fun ownsSession(): Boolean = sessions.ownsSession()
 
     private fun validate(configJson: String) {
         val root = org.json.JSONObject(configJson)
@@ -53,106 +54,48 @@ object V2RayManager {
         }) { "no outbound tagged 'proxy'" }
     }
 
-    @Synchronized
-    fun startCore(
-        context: Context,
-        configJson: String,
-        tunFd: Int,
-        callbacks: CoreCallbackHandler
-    ): Boolean {
-        if (running.get()) return true
-        if (tunFd < 0) {
-            callbacks.onEmitStatus(-1L, "START FAILED: invalid tun fd ($tunFd)")
-            return false
-        }
-
-        return try {
-            validate(configJson)
-
-            if (!envInitialized) {
-                val assetDir = context.filesDir.absolutePath
-                Libv2ray.initCoreEnv(assetDir, "") 
-                envInitialized = true
-                Log.i(TAG, "Xray version: ${runCatching { Libv2ray.checkVersionX() }.getOrNull()}")
-            }
-
-            File(context.cacheDir, "xray_config.json").writeText(configJson)
-
-            val controller = Libv2ray.newCoreController(callbacks)
-            coreController = controller
-            running.set(true)
-            Log.d(TAG, "XRAY: CoreController assigned: $controller")
-
-            coreExecutor.execute {
-                try {
-                    Log.i(TAG, "startLoop(fd=$tunFd)")
-                    controller.startLoop(configJson, tunFd)
-                    Log.i(TAG, "startLoop returned")
-                } catch (t: Throwable) {
-                    Log.e(TAG, "Xray core error", t)
-                    callbacks.onEmitStatus(-1L, "CORE ERROR: ${t.message}")
-                }
-            }
-            true
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to start core", t)
-            callbacks.onEmitStatus(-1L, "START FAILED: ${t.message}")
-            synchronized(V2RayManager) {
-                running.set(false)
-                coreController = null
-            }
-            false
-        }
+    fun ensureCoreEnvReady(context: Context, onDiagnostic: ((String) -> Unit)? = null) {
+        XrayRuntimeInitializer.ensureReady(context, onDiagnostic)
     }
 
-    fun stopCore() {
-        val stopStartMs = System.currentTimeMillis()
-        Log.d(TAG, "XRAY: Stopping core...")
-        val c = synchronized(this) {
-            coreController ?: run {
-                Log.w(TAG, "XRAY: stopCore() called but coreController is already null")
-                return
-            }
-        }
-
-        val thread = Thread({
-            try {
-                Log.d(TAG, "XRAY: Calling stopLoop()...")
-                c.stopLoop()
-                val elapsed = System.currentTimeMillis() - stopStartMs
-                Log.d(TAG, "XRAY: stopLoop() returned in ${elapsed}ms")
-            } catch (t: Throwable) {
-                Log.e(TAG, "XRAY: stopLoop failed", t)
-            } finally {
-                synchronized(this@V2RayManager) {
-                    if (coreController === c) {
-                        Log.d(TAG, "XRAY: Explicitly clearing coreController and running flag AFTER stopLoop")
-                        coreController = null
-                        running.set(false)
+    fun beginStart(
+        context: Context,
+        sessionId: Long,
+        configJson: String,
+        tunFd: Int,
+        onStatus: ((Long, String?) -> Unit)? = null
+    ): Deferred<Boolean>? {
+        require(tunFd >= 0) { "invalid tun fd ($tunFd)" }
+        validate(configJson)
+        val appContext = context.applicationContext
+        var controller: CoreController? = null
+        return sessions.start(
+            id = sessionId,
+            startNative = { onAcknowledged ->
+                XrayRuntimeInitializer.ensureReady(appContext)
+                val instance = Libv2ray.newCoreController(object : CoreCallbackHandler {
+                    override fun startup(): Long {
+                        onAcknowledged()
+                        return 0L
                     }
-                }
-            }
-        }, "xray-stop-thread")
-        thread.start()
-        try {
-            thread.join(2000L)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            Log.w(TAG, "XRAY: Wait for stopLoop interrupted", e)
-        }
-        if (thread.isAlive) {
-            val elapsed = System.currentTimeMillis() - stopStartMs
-            Log.w(TAG, "XRAY: stopLoop() still running after ${elapsed}ms; clearing controller state")
-            synchronized(this) {
-                if (coreController === c) {
-                    coreController = null
-                    running.set(false)
-                }
-            }
-        } else {
-            val elapsed = System.currentTimeMillis() - stopStartMs
-            Log.d(TAG, "XRAY: Core stopped in ${elapsed}ms")
-        }
+
+                    override fun shutdown(): Long = 0L
+
+                    override fun onEmitStatus(code: Long, status: String?): Long {
+                        onStatus?.invoke(code, status)
+                        return 0L
+                    }
+                })
+                controller = instance
+                instance.startLoop(configJson, tunFd)
+            },
+            stopNative = { controller?.stopLoop() }
+        )
+    }
+
+    suspend fun stopCore(throughSessionId: Long = Long.MAX_VALUE, release: (() -> Unit)? = null): Boolean {
+        val stopped = sessions.stopThrough(throughSessionId, release)
+        return withTimeoutOrNull(2_000L) { stopped.await() } == true
     }
 
     fun measureRealPing(testUrl: String = "https://cp.cloudflare.com/generate_204"): Long {
@@ -204,15 +147,24 @@ object V2RayManager {
      * whether the TCP port is open. Returns -1 on any failure, matching
      * v2rayNG's "-1ms" convention.
      */
-    fun measureOutboundDelay(configJson: String, testUrl: String = "https://www.google.com/generate_204"): Long {
-        return try {
-            Libv2ray.measureOutboundDelay(configJson, testUrl)
-        } catch (e: Exception) {
-            Log.d(TAG, "measureOutboundDelay failed: ${e.message}")
-            -1L
-        } catch (t: Throwable) {
-            Log.d(TAG, "measureOutboundDelay throwable: ${t.message}")
-            -1L
+    fun measureOutboundDelay(
+        context: Context,
+        configJson: String,
+        testUrl: String = "https://www.google.com/generate_204"
+    ): Long {
+        return XrayRuntimeInitializer.runAfterReady(context) {
+            try {
+                Libv2ray.measureOutboundDelay(configJson, testUrl)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.d(TAG, "measureOutboundDelay failed: ${e.javaClass.simpleName}")
+                -1L
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                Log.d(TAG, "measureOutboundDelay throwable: ${t.javaClass.simpleName}")
+                -1L
+            }
         }
     }
 }

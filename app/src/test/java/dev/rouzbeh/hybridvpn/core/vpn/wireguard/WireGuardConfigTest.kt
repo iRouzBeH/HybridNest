@@ -3,11 +3,13 @@ package dev.rouzbeh.hybridvpn.core.vpn.wireguard
 import dev.rouzbeh.hybridvpn.core.vpn.v2ray.XrayConfigGenerator
 import dev.rouzbeh.hybridvpn.data.local.VpnProfile
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.net.URLEncoder
 
@@ -16,6 +18,43 @@ class WireGuardConfigTest {
     private val samplePrivKey = "YKh/8+7bVzM+p0yT7v6E2Z1r0x5y8z9w1a2b3c4d5e8="
     private val samplePubKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzHP0JuVo5VCa2wWg4="
     private val samplePsk = "dGVzdHByZXNoYXJlZGtleXRlc3RwcmVzaGFyZWRrZXk="
+
+    @Test
+    fun `standard Base64 encodes with canonical padding and decodes optional padding`() {
+        val codec = WireGuardConfig.Base64Util
+        val one = byteArrayOf(0xfb.toByte())
+        val two = byteArrayOf(0xfb.toByte(), 0xff.toByte())
+        assertEquals("+w==", codec.encodeToString(one))
+        assertEquals("+/8=", codec.encodeToString(two))
+        assertArrayEquals(one, codec.decode("+w=="))
+        assertArrayEquals(one, codec.decode("+w"))
+        assertArrayEquals(two, codec.decode("+/8="))
+        assertArrayEquals(two, codec.decode("  +/\r\n8=  "))
+    }
+
+    @Test
+    fun `malformed Base64 is rejected and reserved requires exactly three decoded bytes`() {
+        val codec = WireGuardConfig.Base64Util
+        listOf("A", "A===", "AA=", "AAAA=", "AA$%", "-w==", "AA==AA").forEach { input ->
+            assertThrows(input, IllegalArgumentException::class.java) { codec.decode(input) }
+        }
+        listOf("AA==", "AAA=", "AAAAAA==").forEach { input ->
+            assertThrows(input, IllegalStateException::class.java) { WireGuardConfig.parseReserved(input) }
+        }
+        assertEquals(listOf(251, 255, 0), WireGuardConfig.parseReserved("[+/\t8A]"))
+        assertEquals(listOf(251, 255, 0), WireGuardConfig.parseReserved("[251, 255, 0]"))
+    }
+
+    @Test
+    fun `synthetic bytes round trip and hexadecimal keys stay canonical`() {
+        val codec = WireGuardConfig.Base64Util
+        val bytes = ByteArray(32) { it.toByte() }
+        val canonical = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+        assertEquals(canonical, codec.encodeToString(bytes))
+        assertEquals(32, codec.decode(canonical).size)
+        assertArrayEquals(bytes, codec.decode(codec.encodeToString(bytes)))
+        assertEquals(canonical, WireGuardConfig.normalizeKey(bytes.joinToString("") { "%02X".format(it) }))
+    }
 
     // ================================================== 1. wireguard:// URI Parsing
 
@@ -511,5 +550,43 @@ class WireGuardConfigTest {
         assertNotNull(updatedEp)
         assertEquals("198.51.100.99", updatedEp!!.first)
         assertEquals(51820, updatedEp.second)
+    }
+
+    @Test
+    fun `generatePingConfig omits inbounds and preserves WireGuard outbound with noKernelTun`() {
+        val profile = wireguardProfile()
+        val root = JSONObject(XrayConfigGenerator.generatePingConfig(profile))
+
+        assertFalse("WireGuard ping config must omit inbounds", root.has("inbounds"))
+
+        val outbounds = root.getJSONArray("outbounds")
+        val proxy = outbounds.getJSONObject(0)
+        assertEquals("proxy", proxy.getString("tag"))
+        assertEquals("wireguard", proxy.getString("protocol"))
+
+        val settings = proxy.getJSONObject("settings")
+        assertTrue("WireGuard ping outbound must keep noKernelTun=true", settings.getBoolean("noKernelTun"))
+        assertEquals(samplePrivKey, settings.getString("secretKey"))
+        val peer = settings.getJSONArray("peers").getJSONObject(0)
+        assertEquals("wg.example.com:51820", peer.getString("endpoint"))
+        assertEquals(samplePubKey, peer.getString("publicKey"))
+
+        val dnsServers = root.getJSONObject("dns").getJSONArray("servers")
+        assertEquals(listOf("8.8.8.8", "1.1.1.1"), (0 until dnsServers.length()).map { dnsServers.getString(it) })
+
+        val removedTags = setOf("tun-in", "socks-in", "http-in")
+        val rules = root.getJSONObject("routing").getJSONArray("rules")
+        assertEquals(2, rules.length())
+        for (i in 0 until rules.length()) {
+            val rule = rules.getJSONObject(i)
+            val inboundTag = rule.optJSONArray("inboundTag")
+            if (inboundTag != null) {
+                val tags = (0 until inboundTag.length()).map { inboundTag.getString(it) }
+                assertTrue("WireGuard ping routing must not reference session inbounds", tags.none { it in removedTags })
+            }
+            if (rule.optString("outboundTag") == "direct") {
+                assertTrue("direct rule in WireGuard ping must remain private-IP scoped", rule.has("ip"))
+            }
+        }
     }
 }

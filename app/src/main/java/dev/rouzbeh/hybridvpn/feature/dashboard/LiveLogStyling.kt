@@ -1,5 +1,7 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
+import java.util.Locale
+
 /**
  * Semantic classification for redacted VPN log lines rendered in [LiveLogFullScreen].
  */
@@ -28,6 +30,11 @@ data class ParsedLogLine(
 object LiveLogStyling {
     private val timestampPrefixRegex = Regex("^\\[(\\d{2}:\\d{2}:\\d{2})\\]\\s*")
     private val sessionPrefixRegex = Regex("^\\[(\\d+)\\]\\s*")
+    private val xrayTimestampPrefixRegex = Regex("^\\d{4}/\\d{2}/\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?\\s+")
+    private val logcatPrefixRegex = Regex("^[VDIWEFA]/[^\\(\\s:]+\\s*\\(\\s*\\d+\\s*\\):\\s*")
+    private val explicitErrorPrefixRegex = Regex("^(?:\\[(?:fatal|error)\\]|(?:fatal|error)\\b\\s*:?|[EF]/)")
+    private val explicitWarningPrefixRegex = Regex("^(?:\\[(?:warning|warn)\\]|(?:warning|warn)\\b\\s*:?|W/)")
+    private val explicitInfoPrefixRegex = Regex("^(?:\\[(?:info|debug)\\]|[IDV]/)")
     private val connectedWordRegex = Regex("\\bconnected\\b")
 
     private val errorKeywords = listOf(
@@ -112,20 +119,62 @@ object LiveLogStyling {
             timestamp = timestamp,
             sessionTag = sessionTag,
             message = message,
-            severity = classifySeverity(rawLine)
+            severity = classifySeverity(message.ifEmpty { rawLine })
         )
     }
 
     internal fun classifySeverity(rawLine: String): LogSeverity {
-        val lower = rawLine.lowercase()
+        val body = stripPrefixesForClassification(rawLine)
+        val lower = body.lowercase(Locale.US)
+
+        // Explicit structured severity prefixes take precedence over loose substring matching
+        // (for example, "[Warning] common/errors: ..." is a warning even though its package
+        // path contains "errors", while "[Error] ... warning ..." remains an error).
+        if (explicitErrorPrefixRegex.containsMatchIn(lower)) {
+            return LogSeverity.ERROR
+        }
+        if (explicitWarningPrefixRegex.containsMatchIn(lower)) {
+            return LogSeverity.WARNING
+        }
+
+        // Normal diagnostic-start status messages remain neutral even if they mention "disconnect".
+        if (lower.startsWith("connectivity check starting")) {
+            return LogSeverity.INFO
+        }
+
+        val bodyWithoutInfoPrefix = if (explicitInfoPrefixRegex.containsMatchIn(lower)) {
+            // Preserve heuristic detection on untagged payload errors/successes inside [Info] lines,
+            // while avoiding letting an explicit [Info] tag block genuine runtime outcomes.
+            lower.replaceFirst(explicitInfoPrefixRegex, "").trimStart()
+        } else {
+            lower
+        }
+
         return when {
-            errorKeywords.any { lower.contains(it) } -> LogSeverity.ERROR
-            warningKeywords.any { lower.contains(it) } -> LogSeverity.WARNING
-            connectedWordRegex.containsMatchIn(lower) ||
-                successKeywords.any { lower.contains(it) } -> LogSeverity.SUCCESS
-            routingDnsKeywords.any { lower.contains(it) } -> LogSeverity.ROUTING_DNS
-            lifecycleKeywords.any { lower.contains(it) } -> LogSeverity.LIFECYCLE
+            errorKeywords.any { bodyWithoutInfoPrefix.contains(it) } -> LogSeverity.ERROR
+            warningKeywords.any { bodyWithoutInfoPrefix.contains(it) } -> LogSeverity.WARNING
+            connectedWordRegex.containsMatchIn(bodyWithoutInfoPrefix) ||
+                successKeywords.any { bodyWithoutInfoPrefix.contains(it) } -> LogSeverity.SUCCESS
+            routingDnsKeywords.any { bodyWithoutInfoPrefix.contains(it) } -> LogSeverity.ROUTING_DNS
+            lifecycleKeywords.any { bodyWithoutInfoPrefix.contains(it) } -> LogSeverity.LIFECYCLE
             else -> LogSeverity.INFO
         }
+    }
+
+    private fun stripPrefixesForClassification(rawLine: String): String {
+        var remaining = rawLine.trimStart()
+        timestampPrefixRegex.find(remaining)?.let {
+            remaining = remaining.substring(it.range.last + 1).trimStart()
+        }
+        sessionPrefixRegex.find(remaining)?.let {
+            remaining = remaining.substring(it.range.last + 1).trimStart()
+        }
+        logcatPrefixRegex.find(remaining)?.let {
+            remaining = remaining.substring(it.range.last + 1).trimStart()
+        }
+        xrayTimestampPrefixRegex.find(remaining)?.let {
+            remaining = remaining.substring(it.range.last + 1).trimStart()
+        }
+        return remaining
     }
 }

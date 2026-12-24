@@ -7,6 +7,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -28,7 +30,7 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = TextPrimary
 )
 
-private val SoraFamily = FontFamily(
+val SoraFamily = FontFamily(
     Font(R.font.sora_thin, FontWeight.Thin),
     Font(R.font.sora_extralight, FontWeight.ExtraLight),
     Font(R.font.sora_light, FontWeight.Light),
@@ -72,11 +74,14 @@ fun OpenNestTheme(
         }
     }
 
+    // Read the same duration scale as Compose animations once for the whole UI.
+    val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
     MaterialTheme(
         colorScheme = DarkColorScheme,
         typography = AppTypography,
         content = {
             CompositionLocalProvider(
+                LocalReducedMotion provides (motionScale?.scaleFactor == 0f),
                 LocalLayoutDirection provides LayoutDirection.Ltr,
                 content = content
             )

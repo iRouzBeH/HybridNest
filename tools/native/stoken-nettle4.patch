@@ -1,0 +1,21 @@
+--- a/src/stc-nettle.c
++++ b/src/stc-nettle.c
+@@ -38 +38,2 @@
+-#include <nettle/sha.h>
++#include <nettle/sha1.h>
++#include <nettle/sha2.h>
+@@ -96 +97 @@
+-	sha1_digest(&md, SHA1_DIGEST_SIZE, out);
++	sha1_digest(&md, out);
+@@ -116 +117 @@
+-	sha256_digest(&md, SHA256_DIGEST_SIZE, out);
++	sha256_digest(&md, out);
+@@ -138 +139 @@
+-	char tmp[BASE64_DECODE_LENGTH(len)];
++	uint8_t tmp[BASE64_DECODE_LENGTH(len) + 1];
+@@ -140 +141 @@
+-	size_t dst_length;
++	size_t dst_length = sizeof(tmp);
+@@ -143 +144 @@
+-	ret = base64_decode_update(&ctx, &dst_length, tmp, len, in);
++	ret = base64_decode_update(&ctx, &dst_length, tmp, len, (const char *)in);

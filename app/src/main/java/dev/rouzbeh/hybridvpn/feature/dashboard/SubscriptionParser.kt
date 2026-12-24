@@ -252,6 +252,53 @@ object SubscriptionParser {
         return parseUriLines(trimmed, fallbackNamePrefix)
     }
 
+    /** Identifies refresh responses safe to apply to an existing group. */
+    internal fun validatedRefreshItems(rawBody: String, fallbackNamePrefix: String): List<ParsedSubscriptionItem> {
+        val parsed = parseBody(rawBody, fallbackNamePrefix)
+        val supported = parsed.filterNot {
+            it.serverAddress.startsWith("ss://", ignoreCase = true) ||
+                it.serverAddress.startsWith("v2ray://", ignoreCase = true)
+        }
+        // A provider can publish multiple client formats. Keep recognized unsupported
+        // entries when supported entries are valid, but never replace a group solely with them.
+        if (supported.isEmpty() || supported.any { !isStructurallyValid(it) }) return emptyList()
+        return parsed
+    }
+
+    private fun isStructurallyValid(item: ParsedSubscriptionItem): Boolean = try {
+        val address = item.serverAddress
+        if (item.isCustomJson) {
+            val outbounds = JSONObject(address).getJSONArray("outbounds")
+            outbounds.length() > 0 && (0 until outbounds.length()).all {
+                outbounds.optJSONObject(it)?.optString("protocol")?.isNotBlank() == true
+            }
+        } else when (address.substringBefore("://").lowercase(Locale.ROOT)) {
+            "vless", "trojan" -> {
+                val authority = address.substringAfter("://").substringBefore('#').substringBefore('?')
+                val split = authority.lastIndexOf('@')
+                val endpoint = authority.substring(split + 1)
+                val host = if (endpoint.startsWith("[")) endpoint.substringAfter('[').substringBefore(']')
+                else endpoint.substringBeforeLast(':')
+                val port = if (endpoint.startsWith("[")) endpoint.substringAfter("]:", "") else endpoint.substringAfterLast(':', "")
+                split > 0 && host.isNotBlank() && host.none(Char::isWhitespace) &&
+                    (port.isEmpty() || (port.toIntOrNull() ?: 0) in 1..65535)
+            }
+            "vmess" -> {
+                val payload = decodeBase64ToUtf8(address.substringAfter("://").substringBefore('#')).orEmpty()
+                val json = JSONObject(payload)
+                json.optString("add").isNotBlank() && json.optString("id").isNotBlank() &&
+                    json.optInt("port", 443) in 1..65535
+            }
+            "wireguard" -> {
+                dev.rouzbeh.hybridvpn.core.vpn.wireguard.WireGuardConfig.parse(address)
+                true
+            }
+            else -> false
+        }
+    } catch (_: Exception) {
+        false
+    }
+
     private fun tryParseCustomXrayJson(text: String): List<ParsedSubscriptionItem> {
         val trimmed = text.trim()
         if (trimmed.startsWith("[")) {

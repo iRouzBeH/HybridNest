@@ -3,6 +3,7 @@ package dev.rouzbeh.hybridvpn.core.vpn.wireguard
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
+import kotlin.io.encoding.Base64
 
 /**
  * Parsed representation of a WireGuard client configuration.
@@ -450,25 +451,13 @@ object WireGuardConfig {
         return key
     }
 
-    /**
-     * Self-contained cross-platform Base64 helper compatible with both JVM unit tests and Android runtimes.
-     */
     internal object Base64Util {
-        fun decode(input: String): ByteArray {
-            val clean = input.trim()
-            return try {
-                java.util.Base64.getDecoder().decode(clean)
-            } catch (_: Throwable) {
-                android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
-            }
-        }
+        private val decoder = Base64.Default.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL)
 
-        fun encodeToString(bytes: ByteArray): String {
-            return try {
-                java.util.Base64.getEncoder().encodeToString(bytes)
-            } catch (_: Throwable) {
-                android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP).trim()
-            }
-        }
+        // Accept folded input from the old Android decoder while validating alphabet and padding.
+        fun decode(input: String): ByteArray =
+            decoder.decode(input.trim().filterNot { it == ' ' || it == '\t' || it == '\r' || it == '\n' })
+
+        fun encodeToString(bytes: ByteArray): String = Base64.Default.encode(bytes)
     }
 }

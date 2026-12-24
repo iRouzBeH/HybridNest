@@ -19,7 +19,9 @@ data class GitHubReleaseInfo(
     val releaseName: String,
     val htmlUrl: String,
     val publishedAt: String?,
-    val notesSummary: String?
+    val notesSummary: String?,
+    val rawBody: String? = null,
+    val releaseSummary: ReleaseSummary? = null
 )
 
 sealed class UpdateCheckResult {
@@ -214,8 +216,9 @@ object GitHubUpdateChecker {
                 rawPublishedAt.ifBlank { null }
             }
 
-            val rawBody = root.optString("body", "").trim()
-            val notesSummary = summarizeReleaseNotes(rawBody)
+            val rawBody = root.optString("body", "").takeIf { it.isNotBlank() }
+            val releaseSummary = ReleaseSummaryExtractor.extract(rawBody)
+            val notesSummary = releaseSummary?.toDisplayText()
 
             GitHubReleaseInfo(
                 tagName = tagName,
@@ -223,7 +226,9 @@ object GitHubUpdateChecker {
                 releaseName = releaseName,
                 htmlUrl = htmlUrl,
                 publishedAt = publishedAt,
-                notesSummary = notesSummary
+                notesSummary = notesSummary,
+                rawBody = rawBody,
+                releaseSummary = releaseSummary
             )
         } catch (_: Exception) {
             null

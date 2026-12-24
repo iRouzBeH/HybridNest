@@ -1,14 +1,21 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
+import dev.rouzbeh.hybridvpn.core.routing.RoutingDecision
+import dev.rouzbeh.hybridvpn.core.routing.RoutingPolicy
+import dev.rouzbeh.hybridvpn.core.routing.RoutingPolicyResolver
+import dev.rouzbeh.hybridvpn.core.vpn.v2ray.XrayConfigGenerator
+import dev.rouzbeh.hybridvpn.data.local.VpnProfile
 import dev.rouzbeh.hybridvpn.service.ConnectionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class ConnectionUiGuardTest {
@@ -377,5 +384,118 @@ class ConnectionUiGuardTest {
                 else -> assertEquals(ServerSelectOutcome.ALLOW_SELECT, outcomeSameProtoDiffProf)
             }
         }
+    }
+
+    @Test
+    fun `evaluateServerSelectTap grants identical selection and reconnect eligibility across failed, untested, and positive historical ping profiles`() {
+        val activeV2ray = VpnProfile(
+            id = 1,
+            name = "Active DE",
+            protocol = "v2rayNG",
+            serverAddress = "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=tcp",
+            isActive = true,
+            ping = 85L
+        )
+        val candidates = listOf(
+            activeV2ray.copy(id = 2, name = "Failed Ping Profile", isActive = false, ping = -1L),
+            activeV2ray.copy(id = 3, name = "Untested Profile", isActive = false, ping = 0L),
+            activeV2ray.copy(id = 4, name = "Positive Ping Profile", isActive = false, ping = 127L)
+        )
+        val crossProtocolFailed = VpnProfile(
+            id = 5,
+            name = "WireGuard Failed",
+            protocol = "WireGuard",
+            serverAddress = "wireguard://priv@example.com:51820?address=10.0.0.2/32&publickey=pub",
+            ping = -1L
+        )
+
+        val expectedByState = listOf(
+            ConnectionState.DISCONNECTED to ServerSelectOutcome.ALLOW_SELECT,
+            ConnectionState.CONNECTED to ServerSelectOutcome.ALLOW_RECONNECT,
+            ConnectionState.CONNECTING to ServerSelectOutcome.SHOW_LOCK_WARNING,
+            ConnectionState.RECONNECTING to ServerSelectOutcome.SHOW_LOCK_WARNING,
+            ConnectionState.DISCONNECTING to ServerSelectOutcome.IGNORE_WHILE_DISCONNECTING,
+            ConnectionState.CANCELING to ServerSelectOutcome.IGNORE_WHILE_DISCONNECTING
+        )
+
+        for ((state, expectedOutcome) in expectedByState) {
+            val outcomes = candidates.map { candidate ->
+                ConnectionLockGuard.evaluateServerSelectTap(
+                    state = state,
+                    isSameProtocol = activeV2ray.protocol == candidate.protocol,
+                    isSameProfile = activeV2ray.id == candidate.id
+                )
+            }
+            assertEquals("All ping states (-1, 0, >0) must share outcome in $state", listOf(expectedOutcome, expectedOutcome, expectedOutcome), outcomes)
+        }
+
+        // Cross-protocol selection while CONNECTED remains blocked by lock warning even when ping is -1
+        assertEquals(
+            ServerSelectOutcome.SHOW_LOCK_WARNING,
+            ConnectionLockGuard.evaluateServerSelectTap(
+                state = ConnectionState.CONNECTED,
+                isSameProtocol = activeV2ray.protocol == crossProtocolFailed.protocol,
+                isSameProfile = activeV2ray.id == crossProtocolFailed.id
+            )
+        )
+    }
+
+    @Test
+    fun `structurally valid failed-ping profile generates valid session config while malformed config and allow-empty routing remain rejected`() {
+        val validFailedPingProfile = VpnProfile(
+            id = 10,
+            name = "CUSTOM XHTTP REALITY",
+            protocol = "v2rayNG",
+            serverAddress = """
+                {
+                  "outbounds": [
+                    {
+                      "tag": "proxy",
+                      "protocol": "vless",
+                      "settings": {
+                        "vnext": [
+                          {
+                            "address": "198.51.100.10",
+                            "port": 443,
+                            "users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none" }]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+            """.trimIndent(),
+            ping = -1L
+        )
+
+        val generated = JSONObject(XrayConfigGenerator.generateConfig(validFailedPingProfile))
+        val inbounds = generated.getJSONArray("inbounds")
+        assertTrue("Generated session config must contain tun-in", (0 until inbounds.length()).any {
+            val ib = inbounds.getJSONObject(it)
+            ib.optString("protocol") == "tun" && ib.optJSONObject("settings")?.optString("name") == "xray0"
+        })
+
+        val malformedFailedPingProfile = validFailedPingProfile.copy(
+            id = 11,
+            name = "Malformed Config",
+            serverAddress = "invalid://not-a-valid-v2ray-config",
+            ping = -1L
+        )
+        try {
+            XrayConfigGenerator.generateConfig(malformedFailedPingProfile)
+            fail("Malformed profile must still be rejected by config generator")
+        } catch (_: IllegalStateException) {
+        }
+
+        val allowEmptyDecision = RoutingPolicyResolver.resolveForTunnelStart(
+            policy = RoutingPolicy(
+                enabled = true,
+                mode = RoutingPolicy.Mode.ALLOW,
+                packages = setOf("com.example.missing"),
+                revision = 1L
+            ),
+            installedPackages = emptySet()
+        )
+        assertTrue("ALLOW mode with zero installed apps must still refuse connection", allowEmptyDecision is RoutingDecision.Refused)
     }
 }

@@ -1,0 +1,9 @@
+3b6b8a57dd1fff7133cfea7ee7dcf5107b7de88a5f902807f3948cc4f9613c9f  app/src/main/jniLibs/arm64-v8a/libopenconnect.so
+ffff7b63a94d72c3f3a7d02c5210a045e48453b24fe6f42d1a94c1f784c12d4d  app/src/main/jniLibs/arm64-v8a/libstoken.so
+75700a0ff6de31c1d18874fc0811ea74856126a6bc7ba180cb423487ad81b6b0  app/src/main/jniLibs/armeabi-v7a/libopenconnect.so
+d230ee941b8cf8dcd0b51f4f5bffb93f43329ee9bc31d0848f4f5f74c8608757  app/src/main/jniLibs/armeabi-v7a/libstoken.so
+dd5ca6d0d9d8fcf28f1a834242f560d5f8da88b99c7ade5385e35339691bad04  app/src/main/jniLibs/x86/libopenconnect.so
+d97d91047be2d4f77920409e3d4e9c07f883ffb142a25a4b59b7722286850eec  app/src/main/jniLibs/x86/libstoken.so
+5621f788fc929371c50214f9f00b1cd9f7b9409f070b5fd22a5ee5d1c5c98754  app/src/main/jniLibs/x86_64/libopenconnect.so
+1a339e105e957cc8296d801c6dc3e60d8c9e5240db4fb82285c08ed43c7908b1  app/src/main/jniLibs/x86_64/libstoken.so
+3b3e444845b47653dbcf6aa67f4a82c99ab4603393560e3edc47906f41e6e029  app/src/main/cpp/include/openconnect.h

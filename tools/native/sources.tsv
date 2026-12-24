@@ -1,0 +1,9 @@
+# SHA-256 archive source-directory official-URL
+5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58 openconnect-9.21.tar.gz openconnect-9.21 https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz
+a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898 gmp-6.3.0.tar.xz gmp-6.3.0 https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz
+3addbc00da01846b232fb3bc453538ea5468da43033f21bb345cb1e9073f5094 nettle-4.0.tar.gz nettle-4.0 https://ftp.gnu.org/gnu/nettle/nettle-4.0.tar.gz
+1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87 libtasn1-4.21.0.tar.gz libtasn1-4.21.0 https://ftp.gnu.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz
+7e2d258071f5db9620aa7ff34259331d004f7beafa3eb18560cfaf60acfbf02a gnutls-3.8.14.tar.xz gnutls-3.8.14 https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.14.tar.xz
+98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821 libxml2-2.15.4.tar.xz libxml2-2.15.4 https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
+102e2d112b275efcdc20ef438670e4f24f08870b9072a81fda316efcc38aef9c stoken-v0.93.tar.gz stoken-0.93 https://codeload.github.com/stoken-dev/stoken/tar.gz/refs/tags/v0.93
+537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b lz4-v1.10.0.tar.gz lz4-1.10.0 https://codeload.github.com/lz4/lz4/tar.gz/refs/tags/v1.10.0

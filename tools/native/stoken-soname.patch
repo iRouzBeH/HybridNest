@@ -1,0 +1,5 @@
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -14 +14 @@
+-libstoken_la_LDFLAGS	= -version-number @APIMAJOR@:@APIMINOR@ \
++libstoken_la_LDFLAGS	= -avoid-version \

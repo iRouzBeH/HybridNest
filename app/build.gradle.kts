@@ -1,5 +1,12 @@
+import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.util.Properties
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.TaskAction
 
 plugins {
     alias(libs.plugins.android.application)
@@ -7,10 +14,89 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val keystorePropertiesFile = rootProject.file("keystore.properties")
+abstract class VerifyReleaseSigningConfigTask : DefaultTask() {
+    @get:Input
+    abstract val allowUnsigned: Property<Boolean>
+
+    @get:Input
+    abstract val signingError: Property<String>
+
+    @TaskAction
+    fun verify() {
+        if (allowUnsigned.get()) {
+            logger.lifecycle(
+                "HybridNest: unsigned release qualification mode enabled (-Phybridnest.allowUnsignedRelease=true); outputs are UNSIGNED and NOT distributable."
+            )
+            return
+        }
+        val error = signingError.get()
+        if (error.isNotEmpty()) {
+            throw GradleException(error)
+        }
+    }
+}
+
+val allowUnsignedRelease = providers.gradleProperty("hybridnest.allowUnsignedRelease")
+    .map { it.trim().equals("true", ignoreCase = false) }
+    .orElse(false)
+    .get()
+
+val keystorePropertiesPathOverride = providers.gradleProperty("hybridnest.keystorePropertiesFile")
+    .orNull
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+
+val keystorePropertiesFile = if (keystorePropertiesPathOverride != null) {
+    val candidate = File(keystorePropertiesPathOverride)
+    if (candidate.isAbsolute) candidate else rootProject.file(keystorePropertiesPathOverride)
+} else {
+    rootProject.file("keystore.properties")
+}
+
 val keystoreProperties = Properties()
-if (keystorePropertiesFile.exists()) {
-    FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+var releaseSigningError: String? = null
+var resolvedReleaseStoreFile: File? = null
+
+if (!allowUnsignedRelease) {
+    if (!keystorePropertiesFile.isFile) {
+        releaseSigningError =
+            "Release signing configuration missing: '${keystorePropertiesFile.name}' was not found. " +
+                "Provide valid release signing properties, or for local non-distributable R8 qualification " +
+                "pass -Phybridnest.allowUnsignedRelease=true. Refusing to fall back to debug signing."
+    } else {
+        val loaded = try {
+            FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+            true
+        } catch (_: IOException) {
+            releaseSigningError =
+                "Release signing configuration unreadable: failed to read '${keystorePropertiesFile.name}'. " +
+                    "Refusing to fall back to debug signing."
+            false
+        }
+        if (loaded) {
+            val requiredKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+            val missingKeys = requiredKeys.filter { keystoreProperties.getProperty(it).isNullOrBlank() }
+            if (missingKeys.isNotEmpty()) {
+                releaseSigningError =
+                    "Release signing configuration incomplete in '${keystorePropertiesFile.name}': " +
+                        "missing or blank properties [${missingKeys.joinToString(", ")}]. " +
+                        "Refusing to fall back to debug signing."
+            } else {
+                val rawStoreFile = keystoreProperties.getProperty("storeFile").trim()
+                val candidateStoreFile = File(rawStoreFile).let {
+                    if (it.isAbsolute) it else File(keystorePropertiesFile.parentFile ?: rootProject.projectDir, rawStoreFile)
+                }
+                if (!candidateStoreFile.isFile) {
+                    releaseSigningError =
+                        "Release keystore file specified by 'storeFile' in '${keystorePropertiesFile.name}' " +
+                            "does not exist or is not a file (${candidateStoreFile.name}). " +
+                            "Refusing to fall back to debug signing."
+                } else {
+                    resolvedReleaseStoreFile = candidateStoreFile
+                }
+            }
+        }
+    }
 }
 
 android {
@@ -23,8 +109,8 @@ android {
         minSdk = 24
         //noinspection OldTargetApi
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -38,11 +124,11 @@ android {
     }
 
     signingConfigs {
-        if (keystorePropertiesFile.exists()) {
+        if (!allowUnsignedRelease && releaseSigningError == null && resolvedReleaseStoreFile != null) {
             create("release") {
-                storeFile = rootProject.file(keystoreProperties.getProperty("storeFile"))
+                storeFile = resolvedReleaseStoreFile
                 storePassword = keystoreProperties.getProperty("storePassword")
-                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyAlias = keystoreProperties.getProperty("keyAlias").trim()
                 keyPassword = keystoreProperties.getProperty("keyPassword")
             }
         }
@@ -56,10 +142,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = if (keystorePropertiesFile.exists()) {
+            signingConfig = if (!allowUnsignedRelease && releaseSigningError == null) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
         }
     }
@@ -68,7 +154,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a")
+            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
             isUniversalApk = true
         }
     }
@@ -90,6 +176,27 @@ android {
         jniLibs {
             useLegacyPackaging = true
         }
+    }
+}
+
+val verifyReleaseSigningConfig = tasks.register<VerifyReleaseSigningConfigTask>("verifyReleaseSigningConfig") {
+    group = "verification"
+    description = "Verifies release signing configuration is complete unless explicit unsigned qualification is requested."
+    allowUnsigned.set(allowUnsignedRelease)
+    signingError.set(releaseSigningError ?: "")
+}
+
+tasks.configureEach {
+    if (name in setOf(
+            "packageRelease",
+            "packageReleaseUniversalApk",
+            "assembleRelease",
+            "bundleRelease",
+            "packageReleaseBundle",
+            "signReleaseBundle"
+        )
+    ) {
+        dependsOn(verifyReleaseSigningConfig)
     }
 }
 
@@ -121,7 +228,7 @@ dependencies {
     ksp(libs.androidx.room.compiler)
 
     // ML Kit Barcode Scanning
-    implementation("com.google.mlkit:barcode-scanning:17.2.0")
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
 
     // Real org.json for JVM unit tests (the Android SDK stub throws "not mocked").
     // Test classpath only; the app binary keeps using the platform implementation.

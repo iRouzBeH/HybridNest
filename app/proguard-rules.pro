@@ -1,45 +1,32 @@
-# Add project specific ProGuard rules here.
-# By default, the flags in this file are appended to flags specified
-# in the Android SDK ProGuard rules.
-# You can edit the include path and order by changing the proguardFiles
-# directive in build.gradle.kts.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# HybridNest R8 / ProGuard configuration.
+# Baseline optimizations, standard attributes, Parcelable, and native method rules
+# are provided by AGP's proguard-android-optimize.txt and library consumer rules.
 
-# Add any custom rules here to prevent over-minification
--keep class dev.rouzbeh.hybridvpn.** { *; }
--keepclassmembers enum * { *; }
-
-# JNI & Native Methods
--keepclasseswithmembernames class * {
+# JNI native method declarations (Kotlin/Java -> C++ in libhybridvpn.so)
+-keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }
 
-# Gomobile / Xray Core bindings
--keep class libv2ray.** { *; }
--keep class go.** { *; }
--dontwarn libv2ray.**
--dontwarn go.**
-
-# Google ML Kit & Barcode Scanning components
--keep class com.google.mlkit.** { *; }
--dontwarn com.google.mlkit.**
--keep class com.google.android.gms.** { *; }
--dontwarn com.google.android.gms.**
--keep class com.google.firebase.components.** { *; }
--dontwarn com.google.firebase.components.**
--keep class * implements com.google.firebase.components.ComponentRegistrar { *; }
--keepclassmembers class * implements com.google.firebase.components.ComponentRegistrar {
-    <init>();
+# C++ -> JVM JNI callbacks invoked via FindClass / GetStaticMethodID / GetMethodID
+# in app/src/main/cpp/native-lib.cpp
+-keep class dev.rouzbeh.hybridvpn.service.VpnStateManager {
+    public static void updateStateFromNative(int);
+    public static void updateStateFromNativeForSession(int, long);
 }
 
-# Preserve attributes for reflection, generics, and annotations
--keepattributes Signature, InnerClasses, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault
+-keep class dev.rouzbeh.hybridvpn.service.HybridVpnService {
+    public void protectSocket(int);
+    private int establishTunNative(java.lang.String, java.lang.String, long);
+}
 
-# JSON / Gson / Serialization support
--keep class com.google.gson.** { *; }
--keep class * implements com.google.gson.TypeAdapter
--keep class * implements com.google.gson.TypeAdapterFactory
--keep class * implements com.google.gson.JsonSerializer
--keep class * implements com.google.gson.JsonDeserializer
+# Preserve Go/Gomobile Xray runtime bindings packaged in app/libs/libv2ray.aar
+# (libv2ray.aar also ships consumer proguard.txt keeping go.** and libv2ray.**)
+-keep class libv2ray.** { *; }
+-keep class go.** { *; }
+
+# Firebase Components discovery (used by ML Kit Barcode Scanning) instantiates
+# ComponentRegistrar implementations via zero-arg constructor reflection.
+-keep class * implements com.google.firebase.components.ComponentRegistrar
+-keepclassmembers class * implements com.google.firebase.components.ComponentRegistrar {
+    public <init>();
+}

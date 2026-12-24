@@ -1,21 +1,20 @@
 package dev.rouzbeh.hybridvpn.feature.dashboard
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
+import java.util.Locale
 
 /**
- * Synchronous local loader and in-memory cache for the bundled 1280px-wide
- * native-aspect-ratio lossless WebP country flags stored under `assets/flags/<code>.webp`.
+ * Bundled 1280px-wide native-aspect-ratio lossless WebP country flags registry stored under
+ * `assets/flags/<code>.webp`.
  *
  * Never performs network requests or disk writes. Unknown/sentinel codes (`"un"`,
  * `"xx"`, `"__loading__"`, or unmapped codes) return `null` immediately.
+ *
+ * Asynchronous off-main-thread decoding and byte-budgeted LRU caching are owned by
+ * [FlagBitmapLoader].
  */
 object BundledFlags {
-
-    private const val MAX_CACHE_ENTRIES = 64
 
     val SUPPORTED_CODES: Set<String> = setOf(
         "ad", "ae", "af", "ag", "ai", "al", "am", "ao", "aq", "ar",
@@ -56,18 +55,12 @@ object BundledFlags {
         "ic" to "es"
     )
 
-    private val bitmapCache = object : LinkedHashMap<String, ImageBitmap>(MAX_CACHE_ENTRIES, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean {
-            return size > MAX_CACHE_ENTRIES
-        }
-    }
-
     /**
-     * Normalizes [rawCode] to a supported 2-letter lowercase flag code, or returns `null`
-     * for `"un"`, `"xx"`, `"__loading__"`, blank, or unmapped codes.
+     * Normalizes [rawCode] to a supported 2-letter lowercase flag code using [Locale.ROOT],
+     * or returns `null` for `"un"`, `"xx"`, `"__loading__"`, blank, or unmapped codes.
      */
     fun normalizeCode(rawCode: String?): String? {
-        val cleaned = rawCode?.lowercase()?.trim() ?: return null
+        val cleaned = rawCode?.trim()?.lowercase(Locale.ROOT) ?: return null
         if (cleaned.length != 2 || cleaned == "un" || cleaned == "xx") return null
         val mapped = CODE_ALIASES[cleaned] ?: cleaned
         return mapped.takeIf { it in SUPPORTED_CODES }
@@ -78,31 +71,12 @@ object BundledFlags {
     fun assetPath(rawCode: String?): String? = normalizeCode(rawCode)?.let { "flags/$it.webp" }
 
     /**
-     * Synchronously decodes and caches the bundled high-resolution WebP flag for [rawCode]
-     * from app assets in full ARGB_8888 quality without scaling or dithering.
-     * Returns `null` if [rawCode] is unknown/unsupported or if asset decoding fails.
+     * Legacy synchronous fallback delegating to [FlagBitmapLoader]'s unified byte-budgeted cache.
+     * Prefer asynchronous [rememberFlagBitmap] / [rememberBadgeFlagBitmaps] in Compose UI.
      */
-    fun getFlagBitmap(context: Context, rawCode: String?): ImageBitmap? {
-        val code = normalizeCode(rawCode) ?: return null
-        synchronized(bitmapCache) {
-            bitmapCache[code]?.let { return it }
-        }
-        return try {
-            val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inScaled = false
-            }
-            val bitmap = context.assets.open("flags/$code.webp").use { stream ->
-                BitmapFactory.decodeStream(stream, null, opts)?.asImageBitmap()
-            }
-            if (bitmap != null) {
-                synchronized(bitmapCache) {
-                    bitmapCache[code] = bitmap
-                }
-            }
-            bitmap
-        } catch (_: Exception) {
-            null
-        }
-    }
+    fun getFlagBitmap(
+        context: Context,
+        rawCode: String?,
+        tier: FlagRenderTier = FlagRenderTier.HERO
+    ): ImageBitmap? = FlagBitmapLoader.getOrDecodeBlocking(context, rawCode, tier)
 }

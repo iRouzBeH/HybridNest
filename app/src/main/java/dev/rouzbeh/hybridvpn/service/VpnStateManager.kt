@@ -45,11 +45,53 @@ sealed class DetailedState {
     data class Connected(val activeProtocol: VpnProtocol) : DetailedState()
 }
 
+enum class IpConfidence {
+    DETECTING,
+    CONFIRMED,
+    UNCONFIRMED,
+    UNCERTAIN,
+    UNAVAILABLE
+}
+
+enum class CountryConfidence {
+    UNKNOWN,
+    CONFIRMED,
+    UNCONFIRMED
+}
+
 data class NetworkInfo(
     val ip: String = "Detecting...",
     val location: String = "Detecting...",
-    val flagCode: String = "un"
-)
+    val flagCode: String = "un",
+    val ipConfidence: IpConfidence = IpConfidence.DETECTING,
+    val countryConfidence: CountryConfidence = CountryConfidence.UNKNOWN
+) {
+    companion object {
+        fun detecting(): NetworkInfo = NetworkInfo(
+            ip = "Detecting...",
+            location = "Detecting...",
+            flagCode = "un",
+            ipConfidence = IpConfidence.DETECTING,
+            countryConfidence = CountryConfidence.UNKNOWN
+        )
+
+        fun unavailable(location: String = "Unavailable"): NetworkInfo = NetworkInfo(
+            ip = "Unavailable",
+            location = location,
+            flagCode = "un",
+            ipConfidence = IpConfidence.UNAVAILABLE,
+            countryConfidence = CountryConfidence.UNKNOWN
+        )
+
+        fun uncertain(location: String = "Conflicting results"): NetworkInfo = NetworkInfo(
+            ip = "Uncertain",
+            location = location,
+            flagCode = "un",
+            ipConfidence = IpConfidence.UNCERTAIN,
+            countryConfidence = CountryConfidence.UNKNOWN
+        )
+    }
+}
 
 object VpnStateManager {
     val vpnLogs =
@@ -336,12 +378,14 @@ object VpnStateManager {
     }
 
     /** Marks an intentional user/app cancellation; affects the next native ERROR report. */
+    @Synchronized
     fun beginIntentionalCancel() {
         intentionalCancelInFlight = true
         clearPreservedUptime()
     }
 
     /** Clears the intentional-cancel flag (new session start or teardown done). */
+    @Synchronized
     fun clearIntentionalCancel() {
         intentionalCancelInFlight = false
     }
@@ -398,7 +442,15 @@ object VpnStateManager {
     var currentSessionId: Long = 0L
         private set
 
+    internal const val CERTIFICATE_ERROR = 4
+    internal const val XRAY_INSECURE_TLS = 5
+    internal const val NATIVE_STOP_UNFINISHED = 6
+    private val _connectionFailureMessage = MutableStateFlow<String?>(null)
+    val connectionFailureMessage: StateFlow<String?> = _connectionFailureMessage.asStateFlow()
+
+    @Synchronized
     fun setCurrentSessionId(id: Long) {
+        if (currentSessionId != id) _connectionFailureMessage.value = null
         currentSessionId = id
     }
 
@@ -413,6 +465,7 @@ object VpnStateManager {
     }
 
     @JvmStatic
+    @Synchronized
     fun updateStateFromNativeForSession(stateCode: Int, forSessionId: Long) {
         if (forSessionId != 0L && currentSessionId != 0L && forSessionId != currentSessionId) {
             logDebug(
@@ -421,7 +474,21 @@ object VpnStateManager {
             )
             return
         }
+        if (stateCode == 2 && (intentionalCancelInFlight ||
+                (!_connectionState.value.isConnectingState && !_connectionState.value.isConnected))
+        ) {
+            return
+        }
         updateStateFromNative(stateCode)
+    }
+
+    @Synchronized
+    internal fun reportUnconfirmedStop(forSessionId: Long) {
+        if (currentSessionId != forSessionId) return
+        val current = _connectionState.value
+        if (current != ConnectionState.CANCELING && current != ConnectionState.CANCELLED) return
+        intentionalCancelInFlight = false
+        updateStateFromNative(NATIVE_STOP_UNFINISHED)
     }
 
     @JvmStatic
@@ -430,7 +497,7 @@ object VpnStateManager {
             0 -> ConnectionState.DISCONNECTED
             1 -> ConnectionState.CONNECTING
             2 -> ConnectionState.CONNECTED
-            3 -> ConnectionState.ERROR
+            3, CERTIFICATE_ERROR, XRAY_INSECURE_TLS, NATIVE_STOP_UNFINISHED -> ConnectionState.ERROR
             else -> ConnectionState.DISCONNECTED
         }
 
@@ -440,7 +507,7 @@ object VpnStateManager {
         }
 
         val prevState = _connectionState.value
-        if (newState == ConnectionState.ERROR &&
+        if (stateCode != CERTIFICATE_ERROR && newState == ConnectionState.ERROR &&
             !intentionalCancelInFlight &&
             _isWaitingForNetwork.value &&
             prevState == ConnectionState.CONNECTED
@@ -478,6 +545,14 @@ object VpnStateManager {
             (effectiveState == ConnectionState.CONNECTED && prevState != ConnectionState.CONNECTED)
         ) {
             _networkInfo.value = NetworkInfo()
+        }
+        if (effectiveState == ConnectionState.FAILED) {
+            _connectionFailureMessage.value = when (stateCode) {
+                CERTIFICATE_ERROR -> "Server certificate verification failed."
+                XRAY_INSECURE_TLS -> "This Xray profile requests unsupported insecure TLS."
+                NATIVE_STOP_UNFINISHED -> "The previous VPN session is still stopping."
+                else -> null
+            }
         }
         _connectionState.value = effectiveState
         applyCommonStateSideEffects(effectiveState, isNative = true)
@@ -586,27 +661,77 @@ object VpnStateManager {
     }
 
     @JvmStatic
-    fun updateNetworkInfo(ip: String, location: String, flagCode: String = "un") {
+    fun updateNetworkInfo(info: NetworkInfo) {
         val state = _connectionState.value
-        val isResetToDetecting = ip == "Detecting..." && location == "Detecting..." && flagCode == "un"
+        val isResetToDetecting = info.ipConfidence == IpConfidence.DETECTING ||
+            (info.ip == "Detecting..." && info.location == "Detecting..." && info.flagCode == "un")
         if (!isResetToDetecting) {
             if (state == ConnectionState.CONNECTING ||
                 state == ConnectionState.RECONNECTING ||
                 state == ConnectionState.DISCONNECTING ||
                 state == ConnectionState.CANCELING
             ) {
-                logDebug(TAG, "Ignored non-detecting networkInfo ($ip, $location, $flagCode) while state=$state")
+                logDebug(TAG, "Ignored non-detecting networkInfo update while state=$state")
                 return
             }
-            if (state == ConnectionState.CONNECTED && ip != "Unavailable") {
+            if (state == ConnectionState.CONNECTED &&
+                info.ipConfidence != IpConfidence.UNAVAILABLE &&
+                info.ipConfidence != IpConfidence.UNCERTAIN &&
+                info.ip != "Unavailable" &&
+                info.ip != "Uncertain"
+            ) {
                 val realIp = lastKnownRealIp
-                if (!realIp.isNullOrBlank() && ip.equals(realIp, ignoreCase = true)) {
-                    logDebug(TAG, "Rejected pre-VPN real IP ($ip) while CONNECTED")
+                if (!realIp.isNullOrBlank() && info.ip.equals(realIp, ignoreCase = true)) {
+                    logDebug(TAG, "Rejected pre-VPN IP match while CONNECTED")
                     return
                 }
             }
         }
-        _networkInfo.value = NetworkInfo(ip, location, flagCode)
+        _networkInfo.value = info
+    }
+
+    @JvmStatic
+    fun updateNetworkInfo(
+        ip: String,
+        location: String,
+        flagCode: String = "un",
+        ipConfidence: IpConfidence = inferIpConfidence(ip, location),
+        countryConfidence: CountryConfidence = inferCountryConfidence(flagCode, ipConfidence)
+    ) {
+        updateNetworkInfo(
+            NetworkInfo(
+                ip = ip,
+                location = location,
+                flagCode = flagCode,
+                ipConfidence = ipConfidence,
+                countryConfidence = countryConfidence
+            )
+        )
+    }
+
+    private fun inferIpConfidence(ip: String, location: String): IpConfidence = when {
+        ip == "Detecting..." || location == "Detecting..." -> IpConfidence.DETECTING
+        ip.equals("Uncertain", ignoreCase = true) -> IpConfidence.UNCERTAIN
+        ip.equals("Unavailable", ignoreCase = true) ||
+            ip.equals("Error", ignoreCase = true) ||
+            ip.equals("Unknown", ignoreCase = true) ||
+            ip == "0.0.0.0" ||
+            ip == "127.0.0.1" ||
+            ip.isBlank() ||
+            location.equals("Unavailable", ignoreCase = true) ||
+            location == "Failed to fetch IP" ||
+            location.contains("VPN exit unavailable", ignoreCase = true) -> IpConfidence.UNAVAILABLE
+        else -> IpConfidence.CONFIRMED
+    }
+
+    private fun inferCountryConfidence(flagCode: String, ipConfidence: IpConfidence): CountryConfidence {
+        val code = flagCode.trim().lowercase()
+        val hasCode = code.length == 2 && code != "un" && code != "xx"
+        return when {
+            ipConfidence == IpConfidence.CONFIRMED && hasCode -> CountryConfidence.CONFIRMED
+            ipConfidence == IpConfidence.UNCONFIRMED && hasCode -> CountryConfidence.UNCONFIRMED
+            else -> CountryConfidence.UNKNOWN
+        }
     }
 
     @JvmStatic

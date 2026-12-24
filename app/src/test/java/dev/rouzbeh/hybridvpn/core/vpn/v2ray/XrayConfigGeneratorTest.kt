@@ -273,24 +273,29 @@ class XrayConfigGeneratorTest {
     }
 
     @Test
-    fun `ping config equals the pre-dns-fix session structure`() {
+    fun `ping config omits session inbounds and preserves outbound-only probe structure`() {
         val root = pingGenerate()
-        val inbounds = root.getJSONArray("inbounds")
-        assertEquals(
-            setOf("tun-in", "socks-in", "http-in"),
-            (0 until inbounds.length()).map { inbounds.getJSONObject(it).getString("tag") }.toSet()
-        )
+        assertFalse("ping config must omit session inbounds", root.has("inbounds"))
+
         val outbounds = root.getJSONArray("outbounds")
+        assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"))
         assertEquals(
             setOf("proxy", "direct", "block", "dns-out"),
             (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }.toSet()
         )
         val rules = routingRules(root)
-        // Old rule set: port-53 -> dns-out, private ips -> direct, inbounds -> proxy.
-        assertEquals(3, rules.length())
+        // Outbound-only probe rule set: port-53 -> dns-out, private IPs -> direct (no session inboundTag catch-all).
+        assertEquals(2, rules.length())
         assertEquals("dns-out", rules.getJSONObject(0).getString("outboundTag"))
         assertEquals("direct", rules.getJSONObject(1).getString("outboundTag"))
-        assertEquals("proxy", rules.getJSONObject(2).getString("outboundTag"))
+        val removedInboundTags = setOf("tun-in", "socks-in", "http-in")
+        for (i in 0 until rules.length()) {
+            val inboundTag = rules.getJSONObject(i).optJSONArray("inboundTag")
+            if (inboundTag != null) {
+                val tags = (0 until inboundTag.length()).map { inboundTag.getString(it) }
+                assertTrue("ping routing must not reference removed session inbounds", tags.none { it in removedInboundTags })
+            }
+        }
     }
 
     @Test
@@ -813,6 +818,203 @@ class XrayConfigGeneratorTest {
             assertTrue(port53Idx >= 0 && geoIpPrivateIdx > port53Idx && rfc1918Idx > port53Idx)
         } finally {
             V2raySettings.resetToDefaults()
+        }
+    }
+
+    // ================================================== Phase 1B.2 TUN name & probe regression coverage
+
+    @Test
+    fun `ordinary session tun-in sets explicit xray0 name with expected settings and no auto interface fields`() {
+        listOf(vlessProfile(), xhttpProfile(), trojanProfile()).forEach { profile ->
+            val root = generate(profile)
+            val inbounds = root.getJSONArray("inbounds")
+            val tags = (0 until inbounds.length()).map { inbounds.getJSONObject(it).getString("tag") }
+            assertEquals(listOf("tun-in", "socks-in", "http-in"), tags)
+
+            val tunInbounds = (0 until inbounds.length())
+                .map { inbounds.getJSONObject(it) }
+                .filter { it.getString("protocol") == "tun" }
+            assertEquals(1, tunInbounds.size)
+
+            val tun = tunInbounds.single()
+            assertEquals("tun-in", tun.getString("tag"))
+            val settings = tun.getJSONObject("settings")
+            assertEquals("xray0", settings.getString("name"))
+            assertEquals(XrayConfigGenerator.DEFAULT_TUN_MTU, settings.getInt("mtu"))
+            assertEquals(8, settings.getInt("userLevel"))
+            assertFalse(settings.has("autoOutboundsInterface"))
+            assertFalse(settings.has("autoSystemRoutingTable"))
+
+            val sniffing = tun.getJSONObject("sniffing")
+            assertTrue(sniffing.getBoolean("enabled"))
+            assertFalse(sniffing.getBoolean("routeOnly"))
+            val destOverride = sniffing.getJSONArray("destOverride")
+            assertEquals(
+                listOf("http", "tls", "quic"),
+                (0 until destOverride.length()).map { destOverride.getString(it) }
+            )
+        }
+    }
+
+    @Test
+    fun `custom session replaces imported inbounds with single named xray0 tun-in while preserving custom outbounds and routing`() {
+        val customWithImportedTun = JSONObject(customXrayJsonConfig()).apply {
+            put(
+                "inbounds",
+                org.json.JSONArray().apply {
+                    put(
+                        JSONObject().apply {
+                            put("tag", "imported-tun")
+                            put("protocol", "tun")
+                            put("settings", JSONObject().put("mtu", 1500))
+                        }
+                    )
+                    put(
+                        JSONObject().apply {
+                            put("tag", "socks")
+                            put("port", 1080)
+                            put("protocol", "socks")
+                        }
+                    )
+                }
+            )
+        }.toString()
+
+        val root = generate(VpnProfile(name = "CustomTun", protocol = "v2rayNG", serverAddress = customWithImportedTun))
+        val inbounds = root.getJSONArray("inbounds")
+        val tags = (0 until inbounds.length()).map { inbounds.getJSONObject(it).getString("tag") }
+        assertEquals(listOf("tun-in", "socks-in", "http-in"), tags)
+
+        val tunInbounds = (0 until inbounds.length())
+            .map { inbounds.getJSONObject(it) }
+            .filter { it.getString("protocol") == "tun" }
+        assertEquals(1, tunInbounds.size)
+
+        val tunSettings = tunInbounds.single().getJSONObject("settings")
+        assertEquals("xray0", tunSettings.getString("name"))
+        assertEquals(XrayConfigGenerator.DEFAULT_TUN_MTU, tunSettings.getInt("mtu"))
+        assertEquals(8, tunSettings.getInt("userLevel"))
+        assertFalse(tunSettings.has("autoOutboundsInterface"))
+        assertFalse(tunSettings.has("autoSystemRoutingTable"))
+
+        val outboundTags = (0 until root.getJSONArray("outbounds").length())
+            .map { root.getJSONArray("outbounds").getJSONObject(it).getString("tag") }
+        assertEquals("proxy", outboundTags[0])
+        assertTrue(outboundTags.contains("fragment"))
+        val rules = routingRules(root)
+        assertTrue((0 until rules.length()).any { rules.getJSONObject(it).optString("outboundTag") == "proxy" })
+    }
+
+    @Test
+    fun `WireGuard session sets explicit xray0 tun-in name with aligned MTU and preserves noKernelTun`() {
+        try {
+            V2raySettings.resetToDefaults()
+            val cases = listOf(
+                sampleWireGuardProfile(mtu = 1360) to 1360,
+                sampleWireGuardProfile(mtu = 1000) to 1280
+            )
+            cases.forEach { (profile, expectedMtu) ->
+                val root = generate(profile)
+                val tun = (0 until root.getJSONArray("inbounds").length())
+                    .map { root.getJSONArray("inbounds").getJSONObject(it) }
+                    .single { it.getString("tag") == "tun-in" }
+                val tunSettings = tun.getJSONObject("settings")
+                assertEquals("xray0", tunSettings.getString("name"))
+                assertEquals(expectedMtu, tunSettings.getInt("mtu"))
+                assertEquals(8, tunSettings.getInt("userLevel"))
+                assertFalse(tunSettings.has("autoOutboundsInterface"))
+                assertFalse(tunSettings.has("autoSystemRoutingTable"))
+
+                val wgProxy = proxyOutbound(root)
+                assertEquals("wireguard", wgProxy.getString("protocol"))
+                val wgSettings = wgProxy.getJSONObject("settings")
+                assertTrue(wgSettings.getBoolean("noKernelTun"))
+                assertEquals(expectedMtu, wgSettings.getInt("mtu"))
+                assertEquals("198.51.100.1:51820", wgSettings.getJSONArray("peers").getJSONObject(0).getString("endpoint"))
+            }
+
+            V2raySettings.WG_MTU_OVERRIDE = 1420
+            val overrideRoot = generate(sampleWireGuardProfile(mtu = 1360))
+            val overrideTun = (0 until overrideRoot.getJSONArray("inbounds").length())
+                .map { overrideRoot.getJSONArray("inbounds").getJSONObject(it) }
+                .single { it.getString("tag") == "tun-in" }
+            assertEquals("xray0", overrideTun.getJSONObject("settings").getString("name"))
+            assertEquals(1420, overrideTun.getJSONObject("settings").getInt("mtu"))
+            assertEquals(1420, proxyOutbound(overrideRoot).getJSONObject("settings").getInt("mtu"))
+        } finally {
+            V2raySettings.resetToDefaults()
+        }
+    }
+
+    @Test
+    fun `ordinary ping configs omit inbounds and keep proxy outbound first with flat DNS and disabled mux`() {
+        val removedTags = setOf("tun-in", "socks-in", "http-in")
+        listOf(vlessProfile(), xhttpProfile(), flowProfile(), ipProfile(), trojanProfile()).forEach { profile ->
+            val root = pingGenerate(profile)
+            assertFalse("ping config must not emit inbounds", root.has("inbounds"))
+
+            val outbounds = root.getJSONArray("outbounds")
+            assertEquals("proxy", outbounds.getJSONObject(0).getString("tag"))
+            val proxy = outbounds.getJSONObject(0)
+            assertFalse(proxy.getJSONObject("mux").getBoolean("enabled"))
+
+            val dns = root.getJSONObject("dns")
+            assertFalse(dns.has("tag"))
+            val servers = dns.getJSONArray("servers")
+            assertEquals(listOf("8.8.8.8", "1.1.1.1"), (0 until servers.length()).map { servers.getString(it) })
+
+            val rules = routingRules(root)
+            for (i in 0 until rules.length()) {
+                val rule = rules.getJSONObject(i)
+                val inboundTag = rule.optJSONArray("inboundTag")
+                if (inboundTag != null) {
+                    val tags = (0 until inboundTag.length()).map { inboundTag.getString(it) }
+                    assertFalse("ping routing must not reference session inbounds", tags.any { it in removedTags })
+                    assertFalse("ping routing must not emit dns-module rules", tags.contains(V2raySettings.TAG_DNS))
+                    assertFalse("ping routing must not emit domestic-dns rules", tags.contains(V2raySettings.TAG_DOMESTIC_DNS))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `rejects legacy insecure share link flags and allows secure or pinned TLS`() {
+        val link = "vless://00000000-0000-0000-0000-000000000001@fixture.invalid:443?security=tls"
+        val profile = VpnProfile(name = "Synthetic", serverAddress = link, protocol = "v2rayNG")
+        for (insecure in listOf("1", "true")) {
+            org.junit.Assert.assertThrows(UnsupportedXrayTlsException::class.java) {
+                XrayConfigGenerator.generateConfig(profile.copy(serverAddress = "$link&allowInsecure=$insecure"))
+            }
+            org.junit.Assert.assertThrows(UnsupportedXrayTlsException::class.java) {
+                XrayConfigGenerator.generatePingConfig(profile.copy(serverAddress = "$link&insecure=$insecure"))
+            }
+        }
+        val secure = XrayConfigGenerator.generateConfig(profile.copy(serverAddress = "$link&allowInsecure=0"))
+        assertTrue(JSONObject(secure).getJSONArray("outbounds").length() > 0)
+
+        val pinned = XrayConfigGenerator.generateConfig(
+            profile.copy(serverAddress = "$link&allowInsecure=1&pcs=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        )
+        assertFalse(
+            JSONObject(pinned).getJSONArray("outbounds").getJSONObject(0)
+                .getJSONObject("streamSettings").getJSONObject("tlsSettings").getBoolean("allowInsecure")
+        )
+    }
+
+    @Test
+    fun `rejects unsupported insecure TLS in custom session and ping configs`() {
+        for (settingsKey in listOf("tlsSettings", "realitySettings")) {
+            val root = JSONObject(customXrayJsonConfig())
+            root.getJSONArray("outbounds").getJSONObject(0).put(
+                "streamSettings", JSONObject("""{"$settingsKey":{"allowInsecure":true}}""")
+            )
+            val profile = VpnProfile(name = "Synthetic", serverAddress = root.toString(), protocol = "v2rayNG")
+            org.junit.Assert.assertThrows(UnsupportedXrayTlsException::class.java) {
+                XrayConfigGenerator.generateConfig(profile)
+            }
+            org.junit.Assert.assertThrows(UnsupportedXrayTlsException::class.java) {
+                XrayConfigGenerator.generatePingConfig(profile)
+            }
         }
     }
 }

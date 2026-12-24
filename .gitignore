@@ -23,6 +23,7 @@ test.kt
 PROJECT_CONTEXT.md
 .agent/
 .agents/
+.gemini/
 .junie/
 .kotlin/
 

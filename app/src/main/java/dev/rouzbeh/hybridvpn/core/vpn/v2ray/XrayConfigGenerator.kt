@@ -14,6 +14,7 @@ object XrayConfigGenerator {
     const val SOCKS_PORT = 10808
     const val HTTP_PORT = 10809
     const val DEFAULT_TUN_MTU = 1400
+    private const val DEFAULT_TUN_NAME = "xray0"
 
     private val UTILITY_PROTOCOLS = setOf("freedom", "blackhole", "dns", "loopback")
 
@@ -184,6 +185,10 @@ object XrayConfigGenerator {
             put("tag", "tun-in")
             put("protocol", "tun")
             put("settings", JSONObject().apply {
+                // Explicit TUN name avoids Xray-core's GetAvailableTunName() -> net.Interfaces()
+                // fallback, which fails on Android with netlinkrib permission denied during JSON parse.
+                // AndroidTun uses the externally supplied tunFd rather than creating an OS interface.
+                put("name", DEFAULT_TUN_NAME)
                 put("mtu", effectiveTunMtu)
                 put("userLevel", 8)
             })
@@ -229,6 +234,7 @@ object XrayConfigGenerator {
 
     private fun generateCustomSessionConfig(rawJson: String): String {
         val root = JSONObject(rawJson.trim())
+        requireSupportedTls(root)
         root.remove("api")
         root.remove("stats")
         root.remove("metrics")
@@ -740,50 +746,9 @@ object XrayConfigGenerator {
             put("disableCache", false)
         })
 
-        // Same inbounds the session builder emits; Libv2ray ignores them for
-        // delay tests (it dials through the proxy outbound directly).
-        val inbounds = JSONArray()
-        inbounds.put(JSONObject().apply {
-            put("tag", "tun-in")
-            put("protocol", "tun")
-            put("settings", JSONObject().apply {
-                put("mtu", 1400)
-                put("userLevel", 8)
-            })
-            put("sniffing", JSONObject().apply {
-                put("enabled", true)
-                put("destOverride", JSONArray().apply { put("http"); put("tls") })
-                put("routeOnly", false)
-            })
-        })
-        inbounds.put(JSONObject().apply {
-            put("tag", "socks-in")
-            put("protocol", "socks")
-            put("listen", "127.0.0.1")
-            put("port", SOCKS_PORT)
-            put("settings", JSONObject().apply {
-                put("auth", "noauth")
-                put("udp", true)
-                put("userLevel", 8)
-            })
-            put("sniffing", JSONObject().apply {
-                put("enabled", true)
-                put("destOverride", JSONArray().apply { put("http"); put("tls") })
-                put("routeOnly", false)
-            })
-        })
-        inbounds.put(JSONObject().apply {
-            put("tag", "http-in")
-            put("protocol", "http")
-            put("listen", "127.0.0.1")
-            put("port", HTTP_PORT)
-            put("settings", JSONObject().apply {
-                put("allowTransparent", false)
-                put("userLevel", 8)
-            })
-        })
-        root.put("inbounds", inbounds)
-
+        // Omit session inbounds (tun-in/socks-in/http-in) in standard delay probes,
+        // matching generateCustomPingConfig() and upstream v2rayNG: MeasureOutboundDelay
+        // parses the entire JSON before clearing Inbound and dialing outbounds[0] directly.
         val outbounds = JSONArray()
         outbounds.put(buildProxyOutbound(profile, forSession = false).apply { put("tag", "proxy") })
         outbounds.put(JSONObject().apply {
@@ -816,15 +781,6 @@ object XrayConfigGenerator {
                     })
                     put("outboundTag", "direct")
                 })
-                put(JSONObject().apply {
-                    put("type", "field")
-                    put("inboundTag", JSONArray().apply {
-                        put("tun-in")
-                        put("socks-in")
-                        put("http-in")
-                    })
-                    put("outboundTag", "proxy")
-                })
             })
         })
 
@@ -833,6 +789,7 @@ object XrayConfigGenerator {
 
     private fun generateCustomPingConfig(rawJson: String): String {
         val root = JSONObject(rawJson.trim())
+        requireSupportedTls(root)
         root.remove("inbounds")
         root.remove("api")
         root.remove("stats")
@@ -860,6 +817,28 @@ object XrayConfigGenerator {
         }
 
         return root.toString()
+    }
+
+    private fun String?.requestsInsecureTls(): Boolean =
+        this == "1" || equals("true", ignoreCase = true)
+
+    private fun requireSupportedTls(node: Any?) {
+        when (node) {
+            is JSONObject -> node.keys().forEach { key ->
+                val value = node.opt(key)
+                if ((key.equals("tlsSettings", ignoreCase = true) ||
+                        key.equals("realitySettings", ignoreCase = true)) &&
+                    value is JSONObject &&
+                    value.keys().asSequence().any {
+                        it.equals("allowInsecure", ignoreCase = true) && value.optBoolean(it)
+                    }
+                ) {
+                    throw UnsupportedXrayTlsException()
+                }
+                requireSupportedTls(value)
+            }
+            is JSONArray -> (0 until node.length()).forEach { requireSupportedTls(node.opt(it)) }
+        }
     }
 
     private fun buildProxyOutbound(profile: VpnProfile, forSession: Boolean): JSONObject {
@@ -1148,13 +1127,14 @@ object XrayConfigGenerator {
             // --- TLS / REALITY (populateTlsSettings) ---
             if (security != null) {
                 // allowInsecure: support "insecure", "allowInsecure", "allow_insecure" like FmtBase
-                val allowInsecureRaw = when {
-                    p["insecure"] == "1" || p["allowInsecure"] == "1" || p["allow_insecure"] == "1" -> true
-                    p["insecure"] == "0" || p["allowInsecure"] == "0" || p["allow_insecure"] == "0" -> false
-                    else -> false
+                val allowInsecureRaw = listOf("insecure", "allowInsecure", "allow_insecure").any { key ->
+                    p[key].requestsInsecureTls()
                 }
                 val pinnedCA = p["pcs"]?.takeIf { it.isNotBlank() }
                 val allowInsecure = allowInsecureRaw && pinnedCA.isNullOrEmpty()
+                if (allowInsecure || (security == "reality" && allowInsecureRaw)) {
+                    throw UnsupportedXrayTlsException()
+                }
 
                 // SNI resolution: mirrors CoreOutboundBuilder.populateTlsSettings
                 val sniParam = p["sni"]?.takeIf { it.isNotBlank() }
@@ -1256,6 +1236,9 @@ object XrayConfigGenerator {
             json.optString("fp").takeIf { it.isNotBlank() }?.let { put("fp", it) }
             json.optString("alpn").takeIf { it.isNotBlank() }?.let { put("alpn", it) }
             json.optString("type").takeIf { it.isNotBlank() }?.let { put("headerType", it) }
+            listOf("insecure", "allowInsecure", "allow_insecure").forEach { key ->
+                if (json.optString(key).requestsInsecureTls()) put(key, "true")
+            }
         }
 
         return JSONObject().apply {
@@ -1274,3 +1257,7 @@ object XrayConfigGenerator {
         }
     }
 }
+
+internal class UnsupportedXrayTlsException : IllegalArgumentException(
+    "This Xray profile requests unsupported insecure TLS. Use a securely configured profile."
+)
